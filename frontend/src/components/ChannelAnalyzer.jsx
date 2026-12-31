@@ -15,6 +15,81 @@ function useKeepAlive() {
   }, []);
 }
 
+// Tooltip for "Average views by upload day": full day name, formatted views in the
+// bar's own colour, and how many uploads the average is based on.
+function DayTooltip({ active, payload }) {
+  if (!active || !payload || !payload.length) return null;
+  const d = payload[0].payload;
+  const n = d.videos ?? 0;
+  return (
+    <div style={{ background: '#1a1d27', border: `1px solid ${d.color}66`, borderRadius: '8px', padding: '10px 14px', boxShadow: `0 4px 18px ${d.color}33` }}>
+      <div style={{ color: '#fff', fontWeight: 700, fontSize: '0.85rem', marginBottom: '4px' }}>{d.day || d.name}</div>
+      <div style={{ color: d.color, fontWeight: 800, fontSize: '1.05rem' }}>
+        {Number(d.value || 0).toLocaleString()} <span style={{ color: 'rgba(255,255,255,0.6)', fontWeight: 500, fontSize: '0.78rem' }}>avg views</span>
+      </div>
+      <div style={{ color: 'rgba(255,255,255,0.5)', fontSize: '0.72rem', marginTop: '2px' }}>
+        {n === 0 ? 'No uploads on this day' : `from ${n} upload${n === 1 ? '' : 's'}`}
+      </div>
+    </div>
+  );
+}
+
+// "Most viral" card. Used twice: the top long-form video (what YouTube's
+// Videos → Popular tab shows) and the top Short, which can have far more views.
+const viralLabel = { display: 'block', fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '4px', fontWeight: 600, letterSpacing: '1px' };
+
+function ViralCard({ heading, icon, video }) {
+  return (
+    <div className="adv-chart-panel" style={{ marginBottom: '20px' }}>
+      <div className="adv-chart-header" style={{ marginBottom: '10px' }}>
+        <span className="adv-chart-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <i className={icon} style={{ color: '#ff0000', fontSize: '1.3rem', filter: 'drop-shadow(0 0 8px rgba(255, 0, 0, 0.8))' }}></i>
+          {heading}
+        </span>
+      </div>
+      <div style={{ padding: '20px 0 0 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '20px' }}>
+        <div style={{ flex: 1, minWidth: '300px' }}>
+          <div style={{ marginBottom: '15px' }}>
+            <span style={viralLabel}>TITLE</span>
+            <h3 style={{ margin: '0', fontSize: '1.1rem', fontWeight: 'bold' }}>
+              {video.url ? (
+                <a href={video.url} target="_blank" rel="noopener noreferrer" style={{ color: '#fff', textDecoration: 'none' }}>
+                  {video.title} <i className="fa-solid fa-arrow-up-right-from-square" style={{ fontSize: '0.7rem', opacity: 0.6 }}></i>
+                </a>
+              ) : (
+                <span style={{ color: '#fff' }}>{video.title}</span>
+              )}
+            </h3>
+            {video.published && (
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Published {video.published}</span>
+            )}
+          </div>
+          {video.description && (
+            <div style={{ marginBottom: '15px' }}>
+              <span style={viralLabel}>DESCRIPTION</span>
+              <p style={{ margin: '0', fontSize: '0.9rem', color: 'var(--text-muted)', lineHeight: '1.5' }}>{video.description}</p>
+            </div>
+          )}
+          {video.tags && video.tags.length > 0 && (
+            <div>
+              <span style={{ ...viralLabel, marginBottom: '6px' }}>TAGS</span>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {video.tags.map((tag, idx) => (
+                  <span key={idx} style={{ background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.7)', padding: '4px 10px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 500 }}>#{tag}</span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', padding: '0 10px' }}>
+          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '5px', fontWeight: 600, letterSpacing: '1px' }}>LIFETIME VIEWS</span>
+          <span className="adv-stat-val" style={{ fontSize: '1.8rem', color: '#fff', margin: 0 }}>{video.views.toLocaleString()}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 
 
 
@@ -34,10 +109,13 @@ const ChannelAnalyzer = () => {
   const [lastUrl, setLastUrl] = useState('');
 
   const [contentDistribution, setContentDistribution] = useState([]);
+  const [distLoading, setDistLoading] = useState(false);
+  const runIdRef = useRef(0);   // ignore late results from an earlier channel
   const [engagementData, setEngagementData] = useState([]);
 
   const [recentVideos, setRecentVideos] = useState([]);
   const [viralVideo, setViralVideo] = useState(null);
+  const [viralShort, setViralShort] = useState(null);
   const [loadingInsights, setLoadingInsights] = useState(false);
 
   const bottomGridRef = useRef(null);
@@ -82,24 +160,33 @@ const ChannelAnalyzer = () => {
     }
     setLoading(true);
     setError(null);
+    const runId = ++runIdRef.current;
+    setContentDistribution([]);
+    setEngagementData([]);
+    setRecentVideos([]);
+    setViralVideo(null);
+    setViralShort(null);
+    let titlesForThemes = [];
+    let channelName = '';
     try {
-      const data = await requestJson('/analyze', {
+      // Channel stats only (YouTube API, a few seconds). This used to call /analyze,
+      // which runs the whole multi-minute Trending Ideas pipeline.
+      const data = await requestJson('/api/channel-overview', {
         method: 'POST',
         body: JSON.stringify({ channel_url: channelUrl }),
-      }, 350000);
+      }, 60000);
       if (data.error) {
         setError(data.error);
       } else {
-        // Fetch dynamic insights first so the whole dashboard appears at once
+        channelName = data.channel?.channel_name || '';
+        // Charts that need no AI: views, upload days, top video
         if (data.channel && data.channel.channel_id) {
           try {
             const insightsData = await requestJson('/api/channel-insights', {
               method: 'POST',
               body: JSON.stringify({ channel_id: data.channel.channel_id })
-            }, 120000);
-            if (insightsData && insightsData.content_distribution) {
-              setContentDistribution(insightsData.content_distribution);
-            }
+            }, 60000);
+            titlesForThemes = (insightsData?.videos || []).map(v => v.title);
             if (insightsData && insightsData.engagement_data) {
               setEngagementData(insightsData.engagement_data);
             }
@@ -113,13 +200,16 @@ const ChannelAnalyzer = () => {
             if (insightsData && insightsData.viral_video) {
               setViralVideo(insightsData.viral_video);
             }
+            if (insightsData && insightsData.viral_short) {
+              setViralShort(insightsData.viral_short);
+            }
 
           } catch (insightsErr) {
             console.error('Failed to fetch channel insights:', insightsErr);
           }
         }
         
-        // Show the completed dashboard
+        // Show the dashboard now; content themes load into it afterwards
         setResults(data);
         setLastUrl(channelUrl);
       }
@@ -127,6 +217,25 @@ const ChannelAnalyzer = () => {
       setError(err.message || 'Failed to connect to the server.');
     } finally {
       setLoading(false);
+    }
+
+    // Content distribution uses the local AI model, so it loads separately and
+    // never holds up the rest of the dashboard.
+    if (titlesForThemes.length > 0) {
+      setDistLoading(true);
+      try {
+        const dist = await requestJson('/api/content-distribution', {
+          method: 'POST',
+          body: JSON.stringify({ titles: titlesForThemes, channel_name: channelName }),
+        }, 180000);
+        if (runId === runIdRef.current && dist?.distribution) {
+          setContentDistribution(dist.distribution);
+        }
+      } catch (distErr) {
+        console.error('Failed to group content by theme:', distErr);
+      } finally {
+        if (runId === runIdRef.current) setDistLoading(false);
+      }
     }
   };
 
@@ -237,39 +346,10 @@ const ChannelAnalyzer = () => {
           
           
           {viralVideo && (
-
-            <div className="adv-chart-panel" style={{marginBottom: '20px'}}>
-              <div className="adv-chart-header" style={{ marginBottom: '10px' }}>
-                <span className="adv-chart-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <i className="fa-brands fa-youtube" style={{ color: '#ff0000', fontSize: '1.3rem', filter: 'drop-shadow(0 0 8px rgba(255, 0, 0, 0.8))' }}></i>
-                  MOST VIRAL VIDEO
-                </span>
-              </div>
-              <div style={{ padding: '20px 0 0 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '20px' }}>
-                <div style={{ flex: 1, minWidth: '300px' }}>
-                  <div style={{ marginBottom: '15px' }}>
-                    <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '4px', fontWeight: 600, letterSpacing: '1px' }}>TITLE</span>
-                    <h3 style={{ margin: '0', fontSize: '1.1rem', color: '#fff', fontWeight: 'bold' }}>{viralVideo.title}</h3>
-                  </div>
-                  <div style={{ marginBottom: '15px' }}>
-                    <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '4px', fontWeight: 600, letterSpacing: '1px' }}>DESCRIPTION</span>
-                    <p style={{ margin: '0', fontSize: '0.9rem', color: 'var(--text-muted)', lineHeight: '1.5' }}>{viralVideo.description}</p>
-                  </div>
-                  <div>
-                    <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '6px', fontWeight: 600, letterSpacing: '1px' }}>TAGS</span>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      {viralVideo.tags && viralVideo.tags.map((tag, idx) => (
-                        <span key={idx} style={{ background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.7)', padding: '4px 10px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 500 }}>#{tag}</span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', padding: '0 10px' }}>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '5px', fontWeight: 600, letterSpacing: '1px' }}>LIFETIME VIEWS</span>
-                  <span className="adv-stat-val" style={{ fontSize: '1.8rem', color: '#fff', margin: 0 }}>{viralVideo.views.toLocaleString()}</span>
-                </div>
-              </div>
-            </div>
+            <ViralCard heading="MOST VIRAL VIDEO" icon="fa-brands fa-youtube" video={viralVideo} />
+          )}
+          {viralShort && (
+            <ViralCard heading="MOST VIRAL SHORT" icon="fa-solid fa-bolt" video={viralShort} />
           )}
 
           <div className="adv-chart-panel" style={{marginBottom: '20px'}}>
@@ -314,13 +394,25 @@ const ChannelAnalyzer = () => {
                   </ResponsiveContainer>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '15px', flexGrow: 1, paddingLeft: '30px' }}>
+                  {distLoading && contentDistribution.length === 0 && (
+                    <span style={{ fontSize: '0.9rem', color: 'rgba(255,255,255,0.6)' }}>
+                      <i className="fa-solid fa-spinner fa-spin" style={{ marginRight: '8px' }}></i>
+                      Grouping videos by theme…
+                    </span>
+                  )}
+                  {!distLoading && contentDistribution.length === 0 && (
+                    <span style={{ fontSize: '0.9rem', color: 'rgba(255,255,255,0.5)' }}>Could not group this channel's videos.</span>
+                  )}
                   {contentDistribution.map((item, idx) => (
                     <div key={idx} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                         <div style={{ width: '10px', height: '10px', borderRadius: '2px', background: item.color, boxShadow: `0 0 8px ${item.color}88` }}></div>
-                        <span style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>{item.name}</span>
+                        <span style={{ fontSize: '0.9rem', color: 'rgba(255,255,255,0.8)' }}>{item.name}</span>
                       </div>
-                      <span style={{ fontSize: '0.95rem', color: '#fff', fontWeight: 'bold' }}>{item.value}%</span>
+                      <span style={{ fontSize: '0.95rem', color: item.color, fontWeight: 'bold', whiteSpace: 'nowrap' }}>
+                        {item.value}%
+                        {item.count > 0 && <span style={{ color: 'rgba(255,255,255,0.45)', fontWeight: 500, fontSize: '0.75rem', marginLeft: '6px' }}>({item.count} videos)</span>}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -335,7 +427,7 @@ const ChannelAnalyzer = () => {
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart key={`bar-${chartAnimationKey}`} data={engagementData} barSize={35} margin={{ top: 20, right: 0, left: 0, bottom: 0 }}>
                     <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 12 }} />
-                    <Tooltip cursor={{ fill: 'rgba(255,255,255,0.05)' }} contentStyle={{ background: '#1a1d27', border: '1px solid rgba(255,255,255,0.1)' }} />
+                    <Tooltip cursor={{ fill: 'rgba(255,255,255,0.05)' }} content={<DayTooltip />} />
                     {engagementData.length > 0 && (
                       <Bar dataKey="value" radius={[4, 4, 0, 0]} isAnimationActive={true} animationBegin={500} animationDuration={2000}>
                         {engagementData.map((entry, index) => (

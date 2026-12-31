@@ -137,6 +137,14 @@ const KeywordExplorer = () => {
               </button>
               <h2 style={{ fontSize: '2.2rem', fontWeight: 800, color: '#fff', margin: '0 0 12px 0', textTransform: 'capitalize' }}>{keyword}</h2>
               <p style={{ color: 'rgba(255,255,255,0.6)', fontSize: '1.05rem', margin: 0 }}>Keyword Explorer Analysis</p>
+              {results.data_sources && (
+                <p style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.82rem', margin: '8px 0 0 0' }}>
+                  <i className="fa-solid fa-satellite-dish" style={{ color: '#22c55e', marginRight: '6px' }}></i>
+                  Live data: {results.data_sources.join(' · ')}
+                  {results.fetched_at && <> · fetched {new Date(results.fetched_at).toLocaleTimeString()}</>}
+                  {results.trends?.url && <> · <a href={results.trends.url} target="_blank" rel="noreferrer" style={{ color: '#a855f7' }}>view on Google Trends</a></>}
+                </p>
+              )}
             </div>
             
             <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginTop: '30px' }}>
@@ -155,7 +163,7 @@ const KeywordExplorer = () => {
                 <i className="fa-solid fa-arrow-trend-up" style={{ filter: 'drop-shadow(0 0 5px rgba(239, 68, 68, 0.8))' }}></i>
               </div>
               <div>
-                <span style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.6)', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.8px' }}>SEARCH VOLUME</span>
+                <span style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.6)', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.8px' }}>DEMAND</span>
                 <h4 style={{ fontSize: '1.6rem', fontWeight: 800, color: '#ef4444', margin: '6px 0', textShadow: '0 0 10px rgba(239, 68, 68, 0.5)' }}>{results.search_volume}</h4>
                 <p style={{ fontSize: '0.9rem', color: 'rgba(255,255,255,0.5)', margin: 0 }}>{results.search_volume_details}</p>
               </div>
@@ -177,7 +185,7 @@ const KeywordExplorer = () => {
                 <i className="fa-solid fa-trophy" style={{ filter: 'drop-shadow(0 0 5px rgba(168, 85, 247, 0.8))' }}></i>
               </div>
               <div>
-                <span style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.6)', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.8px' }}>OVERALL SCORE</span>
+                <span style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.6)', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.8px' }}>OPPORTUNITY SCORE</span>
                 <h4 style={{ fontSize: '1.6rem', fontWeight: 800, color: '#22c55e', margin: '6px 0', textShadow: '0 0 10px rgba(34, 197, 94, 0.5)' }}>{results.overall_score}/100</h4>
                 <p style={{ fontSize: '0.9rem', color: 'rgba(255,255,255,0.5)', margin: 0 }}>{results.overall_score_details}</p>
               </div>
@@ -196,7 +204,10 @@ const KeywordExplorer = () => {
           </div>
 
           <div className="glass-card" style={{ padding: '32px', background: '#000000' }}>
-            <h3 style={{ fontSize: '1.3rem', fontWeight: 800, color: '#fff', marginBottom: '32px' }}>Related Keyword Opportunities</h3>
+            <h3 style={{ fontSize: '1.3rem', fontWeight: 800, color: '#fff', marginBottom: '8px' }}>Related Keyword Opportunities</h3>
+            <p style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.82rem', margin: '0 0 28px 0' }}>
+              Related searches suggested by YouTube autocomplete, each measured on its own live search results. Best opportunity first.
+            </p>
 
             {results.related_keywords && results.related_keywords.length > 0 ? (
               <div style={{ overflowX: 'auto' }}>
@@ -204,9 +215,9 @@ const KeywordExplorer = () => {
                   <thead>
                     <tr style={{ color: 'rgba(255,255,255,0.6)', fontSize: '0.85rem', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.5px' }}>
                       <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }}>KEYWORD <i className="fa-solid fa-arrow-down-a-z" style={{ marginLeft: '4px', opacity: 0.5 }}></i></th>
-                      <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }}>SEARCH VOLUME</th>
+                      <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }} title="Median views of the top YouTube results for this keyword (live)">DEMAND</th>
                       <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }}>COMPETITION</th>
-                      <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }}>OVERALL SCORE</th>
+                      <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)' }}>OPPORTUNITY</th>
                       <th style={{ padding: '0 20px 20px 20px', borderBottom: '2px solid rgba(255,255,255,0.05)', textAlign: 'center' }}>DIFFICULTY</th>
                     </tr>
                   </thead>

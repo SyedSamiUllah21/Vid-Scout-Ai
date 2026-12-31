@@ -9,6 +9,8 @@ import time as _time
 import traceback
 import logging
 import hashlib
+import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeoutError
 
 # ── Structured Logging Setup ────────────────────────────────────────────────
@@ -47,11 +49,14 @@ from flask_limiter.util import get_remote_address
 from flask_caching import Cache
 from dotenv import dotenv_values
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
-from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.utils.json import parse_json_markdown, parse_partial_json
+
+import idea_diversity
+import keyword_data
 
 _env_path = pathlib.Path(__file__).resolve().parent / ".env"
 
@@ -180,10 +185,10 @@ CORS(app, resources={r"/api/*": {"origins": "*"},
                      r"/analyze": {"origins": "*"}})
 
 # ── Rate Limiting — Redis-backed (shared across workers) with memory fallback ─
-_REDIS_URL = os.environ.get("REDIS_URL", "").strip()
+_REDIS_URL = _get_env("REDIS_URL")  # environment first, then backend/.env
 _limiter_storage = _REDIS_URL if _REDIS_URL else "memory://"
 if _REDIS_URL:
-    logger.info(f"[Startup] Rate limiter: Redis ({_REDIS_URL[:30]}...)")
+    logger.info(f"[Startup] Rate limiter: Redis ({urllib.parse.urlparse(_REDIS_URL).hostname})")
 else:
     logger.info("[Startup] Rate limiter: in-memory (add REDIS_URL env var for shared limits)")
 
@@ -210,6 +215,21 @@ else:
     logger.info("[Startup] Response cache: SimpleCache (in-memory, per-worker — add REDIS_URL for shared cache)")
 
 cache = Cache(app, config=_cache_config)
+
+
+@limiter.request_filter
+def _local_dev_unlimited() -> bool:
+    """Running on your own computer (not production): requests from this machine are not
+    rate-limited. Every local request comes from 127.0.0.1 (the Vite proxy), so a few
+    clicks plus a test run would otherwise share one '3 per minute' budget."""
+    return not _IS_PRODUCTION and request.remote_addr in ("127.0.0.1", "::1", "localhost")
+
+
+@app.errorhandler(429)
+def _too_many_requests(exc):
+    limit = getattr(exc, "description", "") or "the rate limit"
+    return jsonify({"error": f"Too many requests ({limit}). Please wait a minute and try again."}), 429
+
 
 TIMEFRAME_MAP = {
     "3d": "past 3 days",
@@ -847,14 +867,23 @@ def research_reddit(query: str, max_results: int = 5) -> list[dict]:
     return results
 
 
+# DuckDuckGo refuses many networks. One research run makes dozens of searches, and
+# retrying each for 10 s added 3+ minutes. After 3 failures in a row, stop asking for a while.
+_DDG_MAX_FAILURES, _DDG_PAUSE_SECONDS = 3, 600
+_ddg = {"failures": 0, "paused_until": 0.0}
+
+
 def research_duckduckgo(query: str, max_results: int = 5) -> list[dict]:
     """Scrape DuckDuckGo HTML for real web search results."""
     results = []
+    if _time.time() < _ddg["paused_until"]:
+        return results
     try:
         encoded_q = urllib.parse.quote(query)
         # df=w forces past week results in DuckDuckGo
         url = f"https://html.duckduckgo.com/html/?q={encoded_q}&df=w"
-        resp = _session.get(url, timeout=10)
+        resp = requests.get(url, headers=dict(_session.headers), timeout=(4, 8))   # no retries
+        _ddg["failures"] = 0
         if resp.status_code != 200:
             return []
         html = resp.text
@@ -875,25 +904,35 @@ def research_duckduckgo(query: str, max_results: int = 5) -> list[dict]:
                     "source": "DuckDuckGo"
                 })
         logger.info(f"[DuckDuckGo] '{query}' -> {len(results)} results")
+    except requests.exceptions.RequestException as e:
+        _ddg["failures"] += 1
+        logger.warning(f"[DuckDuckGo] '{query[:50]}' failed: {type(e).__name__}")
+        if _ddg["failures"] >= _DDG_MAX_FAILURES:
+            _ddg["failures"], _ddg["paused_until"] = 0, _time.time() + _DDG_PAUSE_SECONDS
+            logger.warning(f"[DuckDuckGo] unreachable, skipped for {_DDG_PAUSE_SECONDS // 60} minutes")
     except Exception as e:
         logger.error(f"[DuckDuckGo] FAILED: {e}")
     return results
 
 
-def research_youtube_videos(query: str, max_results: int = 8, timeframe: str = "7d") -> list[dict]:
-    """Search YouTube for trending videos — YouTube Data API (with key failover) or HTML scrape fallback."""
+def research_youtube_videos(query: str, max_results: int = 8, timeframe: str = "7d",
+                            duration: str | None = None) -> list[dict]:
+    """Search YouTube for trending videos — YouTube Data API (with key failover) or HTML scrape fallback.
+    duration: 'medium' (4-20 min) / 'long' (20+ min) to skip Shorts, which otherwise make up
+    most of the most-viewed results."""
     yt_keys = get_youtube_api_keys()
     results = []
     for key_idx, yt_key in enumerate(yt_keys, 1):
         try:
             youtube = build("youtube", "v3", developerKey=yt_key)
-            days_map = {"3d": 3, "7d": 7, "28d": 28, "30d": 30, "90d": 90, "365d": 365, "lifetime": 3650}
+            days_map = {"3d": 3, "7d": 7, "14d": 14, "28d": 28, "30d": 30, "90d": 90, "365d": 365, "lifetime": 3650}
             days = days_map.get(timeframe, 7)
             after = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
-            resp = youtube.search().list(
-                part="snippet", q=query, type="video",
-                order="viewCount", publishedAfter=after, maxResults=max_results,
-            ).execute(num_retries=0)
+            params = dict(part="snippet", q=query, type="video",
+                          order="viewCount", publishedAfter=after, maxResults=max_results)
+            if duration:
+                params["videoDuration"] = duration
+            resp = youtube.search().list(**params).execute(num_retries=0)
             for item in resp.get("items", []):
                 vid_id = item["id"].get("videoId", "")
                 snip   = item.get("snippet", {})
@@ -903,7 +942,8 @@ def research_youtube_videos(query: str, max_results: int = 8, timeframe: str = "
                     results.append({"title": title,
                                     "url": f"https://www.youtube.com/watch?v={vid_id}",
                                     "snippet": snip.get("description", "")[:200] or f"Trending by {ch_name}",
-                                    "source": f"YouTube - {ch_name}"})
+                                    "source": f"YouTube - {ch_name}",
+                                    "_query": query})   # found by searching this channel term
             logger.info(f"[YouTube API] '{query}' -> {len(results)} results (key {key_idx})")
             return results
         except Exception as e:
@@ -936,6 +976,136 @@ def research_youtube_videos(query: str, max_results: int = 8, timeframe: str = "
     except Exception as e:
         logger.error(f"[YouTube Scrape] FAILED: {e}")
     return results
+
+
+def _youtube_call(fn):
+    """Run fn(youtube_client) with API-key failover. None if every key fails."""
+    for key_idx, yt_key in enumerate(get_youtube_api_keys(), 1):
+        try:
+            return fn(build("youtube", "v3", developerKey=yt_key))
+        except Exception as exc:
+            err = str(exc).lower()
+            if any(k in err for k in ("quota", "rate", "limit", "403", "exceeded")):
+                logger.info(f"[YouTube] key {key_idx} rate-limited, trying the next one")
+                continue
+            logger.warning(f"[YouTube] call failed: {exc}")
+            return None
+    return None
+
+
+def _unique_titles(titles: list) -> list:
+    """Drop empty and repeated titles (case-insensitive), keep order."""
+    seen, out = set(), []
+    for t in titles or []:
+        t = (t or "").strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
+
+
+def fetch_channel_title_sample(channel_id: str, n: int = 25) -> dict:
+    """The channel's most popular long-form titles and its latest long-form titles.
+    A handful of uploads from the last few weeks says little about what a channel is
+    (5 recent titles once made a phone-review channel look like a 'tech myths' channel);
+    its most-watched videos say what its audience actually comes for."""
+    if not (channel_id or "").startswith("UC"):
+        return {"popular": [], "recent": [], "categories": []}
+    tail = channel_id[2:]
+
+    def _items(youtube, prefix):
+        try:
+            resp = youtube.playlistItems().list(part="snippet", playlistId=prefix + tail,
+                                                maxResults=n).execute(num_retries=0)
+        except HttpError as exc:
+            if getattr(exc.resp, "status", None) == 403:
+                raise
+            return []          # playlist missing for this channel
+        return [i["snippet"] for i in resp.get("items", [])
+                if i.get("snippet", {}).get("title") not in (None, "", "Private video", "Deleted video")]
+
+    def _fetch(youtube):
+        popular, recent = _items(youtube, "UULP"), _items(youtube, "UULF")
+        # Which YouTube categories the channel publishes in (e.g. 28 = Science & Technology).
+        # Research videos from other categories (a 'Texas Tech' football game on a tech
+        # channel) are off-topic however many views they have. 1 quota unit.
+        ids = list(dict.fromkeys(sn.get("resourceId", {}).get("videoId") for sn in popular + recent))
+        ids = [i for i in ids if i][:50]
+        cats = Counter()
+        if ids:
+            resp = youtube.videos().list(part="snippet", id=",".join(ids)).execute(num_retries=0)
+            cats.update(v["snippet"].get("categoryId", "") for v in resp.get("items", []))
+        total = sum(cats.values())
+        categories = sorted(c for c, k in cats.items() if c and total and k / total >= 0.1)
+        return {"popular": [html_decoder.unescape(sn["title"]) for sn in popular],
+                "recent": [html_decoder.unescape(sn["title"]) for sn in recent],
+                "categories": categories}
+
+    out = _youtube_call(_fetch) or {"popular": [], "recent": [], "categories": []}
+    logger.info(f"[ChannelTitles] {len(out['popular'])} popular + {len(out['recent'])} recent long-form titles"
+                f" | categories {out['categories']}")
+    return out
+
+
+def enrich_youtube_evidence(sources: list[dict], own_channel_id: str = "") -> list[dict]:
+    """Add real numbers to YouTube research results: views, days since upload and the
+    uploader's subscribers (fields _views, _age_days, _subs, _channel). Marks the analysed
+    channel's own uploads with _own_channel. Costs 1 quota unit per 50 videos/channels."""
+    ids = {}
+    for s in sources:
+        m = re.search(r"(?:v=|youtu\.be/|/shorts/)([\w-]{11})", s.get("url", ""))
+        if m:
+            ids.setdefault(m.group(1), []).append(s)
+    if not ids:
+        return sources
+
+    def _fetch(youtube):
+        stats, subs = {}, {}
+        vid_list = list(ids)
+        for i in range(0, len(vid_list), 50):
+            resp = youtube.videos().list(part="snippet,statistics,contentDetails",
+                                         id=",".join(vid_list[i:i + 50])).execute(num_retries=0)
+            for v in resp.get("items", []):
+                stats[v["id"]] = v
+        ch_list = list({v["snippet"].get("channelId", "") for v in stats.values()} - {""})
+        for i in range(0, len(ch_list), 50):
+            resp = youtube.channels().list(part="statistics",
+                                           id=",".join(ch_list[i:i + 50])).execute(num_retries=0)
+            for c in resp.get("items", []):
+                st = c.get("statistics", {})
+                subs[c["id"]] = 0 if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
+        return stats, subs
+
+    got = _youtube_call(_fetch)
+    if not got:
+        return sources
+    stats, subs = got
+    now = datetime.utcnow()
+    for vid, items in ids.items():
+        v = stats.get(vid)
+        if not v:
+            continue
+        snip = v.get("snippet", {})
+        ch = snip.get("channelId", "")
+        try:
+            age = max((now - datetime.strptime(snip.get("publishedAt", "")[:19], "%Y-%m-%dT%H:%M:%S")).total_seconds() / 86400, 0.5)
+        except ValueError:
+            age = None
+        for s in items:
+            s["_views"] = int(v.get("statistics", {}).get("viewCount", 0))
+            s["_age_days"] = age
+            s["_subs"] = subs.get(ch, 0)
+            s["_channel"] = snip.get("channelTitle", "")
+            s["_category"] = snip.get("categoryId", "")
+            # Shorts (up to 3 min) rack up huge views on memes and AI clips; they are kept
+            # as signals but do not count as proof of a topic for long-form ideas
+            s["_short"] = (_iso_seconds(v.get("contentDetails", {}).get("duration", "")) <= 180
+                           or "#short" in (snip.get("title", "") + snip.get("description", "")).lower())
+            if own_channel_id and ch == own_channel_id:
+                s["_own_channel"] = True
+    with_numbers = sum(1 for s in sources if s.get("_views") is not None)
+    logger.info(f"[YouTube evidence] numbers added to {with_numbers}/{len(sources)} results")
+    return sources
 
 
 def research_google_trends_rss(keywords: list, geo: str = "US") -> list[dict]:
@@ -1643,7 +1813,7 @@ def infer_channel_niche(channel_info: dict) -> dict:
     name = channel_info.get("channel_name", "")
     description = (channel_info.get("description") or "")[:800]
     titles = channel_info.get("recent_video_titles", [])
-    titles_block = "\n".join(f"- {t}" for t in titles[:12]) or "Not available"
+    titles_block = "\n".join(f"- {t}" for t in titles[:20]) or "Not available"
 
     # If description is still generic/empty, make the channel NAME the primary signal
     desc_is_generic = (
@@ -1671,6 +1841,7 @@ def infer_channel_niche(channel_info: dict) -> dict:
         "- keywords must be SPECIFIC (e.g. 'sleep science', 'REM sleep', 'circadian rhythm') NOT generic\n"
         "- search_queries are 4-8 words each, real Google searches someone would do to research this topic\n"
         "- NEVER use: 'trending', 'viral', 'YouTube', 'content creation', 'social media'\n"
+        "- Describe what MOST of the titles have in common, not one unusual video\n"
         "- If description says 'Share your videos with friends' IGNORE IT - use the channel name instead"
     )
 
@@ -1827,117 +1998,79 @@ def deep_research(niche_info: dict | str, timeframe: str) -> list[dict]:
     return all_results
 
 
-def call_groq_api_with_retries(system_prompt: str, human_prompt: str, temperature: float = 0.5, max_tokens: int = 1000, max_attempts: int = 5, require_json: bool = False) -> str:
-    """Helper to call Groq API with robust fallback chain across multiple providers, keys, and models.
-    
-    Failover order:
-    1. Groq key 1 -> llama-3.3-70b-versatile, llama-3.1-8b-instant, llama-3.2-3b-preview
-    2. Groq key 2 -> llama-3.3-70b-versatile, llama-3.1-8b-instant, llama-3.2-3b-preview
-    3. OpenRouter key 1 -> gemini-2.0-flash, llama-3.1-8b, mistral-7b
-    4. OpenRouter key 2 -> gemini-2.0-flash, llama-3.1-8b, mistral-7b
-    """
-    groq_keys = get_groq_api_keys()
-    openrouter_keys = get_openrouter_api_keys()
+# Providers retire models often: every model this app first shipped with now answers 404.
+# Change these from the environment (comma separated) without touching the code.
+def _model_list(var: str, default: str) -> list[str]:
+    return [m.strip() for m in (_get_env(var) or default).split(",") if m.strip()]
 
-    if not groq_keys and not openrouter_keys:
-        raise ValueError(
-            "No API keys configured. Add GROQ_API_KEY or OPENROUTER_API_KEY to your .env file."
-        )
-    
-    # Groq hard limit is 8192 output tokens — cap it to avoid 400 errors
-    GROQ_MAX_TOKENS = 8000
-    groq_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama-3.2-3b-preview"]
-    openrouter_models = ["google/gemini-2.0-flash-001", "meta-llama/llama-3.1-8b-instruct:free", "mistralai/mistral-7b-instruct:free"]
-    
-    # Build ordered list of (url, headers, model, key_label, provider_max_tokens) tuples to try
-    providers = []
-    
-    # Add all Groq keys x models — cap tokens at GROQ_MAX_TOKENS
-    for key_idx, groq_key in enumerate(groq_keys, 1):
-        groq_headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-        for model in groq_models:
-            providers.append(("https://api.groq.com/openai/v1/chat/completions", groq_headers, model, f"Groq-key{key_idx}", GROQ_MAX_TOKENS))
-    
-    # Add all OpenRouter keys x models
-    for key_idx, or_key in enumerate(openrouter_keys, 1):
-        or_headers = {"Authorization": f"Bearer {or_key}", "Content-Type": "application/json"}
-        for model in openrouter_models:
-            providers.append(("https://openrouter.ai/api/v1/chat/completions", or_headers, model, f"OpenRouter-key{key_idx}", max_tokens))
-    
-    logger.info(f"[API Helper] Built failover chain with {len(providers)} provider+key+model combos")
-    last_error = None
-    
-    for idx, (url, headers, model, key_label, provider_max_tokens) in enumerate(providers):
-        # Use the smaller of requested tokens and provider limit
-        effective_tokens = min(max_tokens, provider_max_tokens)
-        logger.info(f"[API Helper] Trying {idx+1}/{len(providers)}: {key_label} / {model} (max_tokens={effective_tokens})")
-        
+
+GROQ_MODELS = _model_list("GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b")
+OPENROUTER_MODELS = _model_list("OPENROUTER_MODELS", "openai/gpt-4o-mini")
+# Groq counts prompt + max_tokens against its per-minute limit (8,000 on the free plan)
+GROQ_MAX_TOKENS = int(_get_env("GROQ_MAX_TOKENS") or 3500)
+_retired_models: set = set()     # answered "no such model": skipped until restart
+
+
+def llm_configured() -> bool:
+    return bool(get_groq_api_keys() or get_openrouter_api_keys())
+
+
+def call_groq_api_with_retries(system_prompt: str, human_prompt: str, temperature: float = 0.5,
+                               max_tokens: int = 1000, max_attempts: int = 5, require_json: bool = False) -> str:
+    """One chat answer from the first provider that works.
+
+    Order: each Groq model on every Groq key, best model first, then OpenRouter. A rate
+    limit, an error or an empty answer moves straight on to the next (each model has its
+    own limit, so waiting is slower than switching)."""
+    groq = "https://api.groq.com/openai/v1/chat/completions"
+    openrouter = "https://openrouter.ai/api/v1/chat/completions"
+    providers = [(groq, k, m, f"Groq-key{i}") for m in GROQ_MODELS for i, k in enumerate(get_groq_api_keys(), 1)]
+    providers += [(openrouter, k, m, f"OpenRouter-key{i}")
+                  for m in OPENROUTER_MODELS for i, k in enumerate(get_openrouter_api_keys(), 1)]
+    if not providers:
+        raise ValueError("No AI API key configured. Add GROQ_API_KEY or OPENROUTER_API_KEY.")
+
+    last_error = "every model is retired"
+    for url, key, model, label in providers:
+        if (url, model) in _retired_models:
+            continue
+        is_groq = url == groq
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system_prompt},
+                         {"role": "user", "content": human_prompt}],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if is_groq:
+            if "gpt-oss" in model:
+                # reasoning model: keep it short and leave room for the answer itself
+                payload["reasoning_effort"] = "low"
+                payload["max_tokens"] = max_tokens + 500
+            payload["max_tokens"] = min(payload["max_tokens"], GROQ_MAX_TOKENS)
+        if require_json:
+            payload["response_format"] = {"type": "json_object"}
         try:
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": human_prompt},
-                ],
-                "temperature": temperature,
-                "max_tokens": effective_tokens,
-            }
-            # Force JSON mode for Groq APIs if required (most Groq models support this)
-            if require_json and "api.groq.com" in url:
-                payload["response_format"] = {"type": "json_object"}
-
-            resp = _session.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=25  # Reduced from 120 to 25 to allow fast failover
-            )
-            
-            # Log ALL non-200 responses with full body for debugging
+            resp = _session.post(url, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                                 json=payload, timeout=40)
             if resp.status_code != 200:
-                try:
-                    err_body = resp.json()
-                    err_msg = str(err_body.get("error", {}).get("message", str(err_body)))
-                except Exception:
-                    err_msg = resp.text[:300]
-                logger.error(f"[API Helper] HTTP {resp.status_code} for {key_label}/{model}: {err_msg}")
-                last_error = f"HTTP {resp.status_code}: {err_msg}"
-                if resp.status_code == 429:
-                    _time.sleep(3)
-                else:
-                    _time.sleep(1)
+                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                logger.warning(f"[LLM] {label}/{model} {last_error}")
+                if resp.status_code == 404 or "decommissioned" in resp.text:
+                    _retired_models.add((url, model))
                 continue
-                
-            resp_json = resp.json()
-            
-            # Check for error field in a 200 response
-            if "error" in resp_json:
-                err_msg = str(resp_json["error"].get("message", "") if isinstance(resp_json["error"], dict) else resp_json["error"])
-                logger.error(f"[API Helper] Error in 200 response for {key_label}/{model}: {err_msg}")
-                last_error = err_msg
-                _time.sleep(2)
+            choice = (resp.json().get("choices") or [{}])[0]
+            content = ((choice.get("message") or {}).get("content") or "").strip()
+            if not content:
+                last_error = f"empty answer ({choice.get('finish_reason')})"
+                logger.warning(f"[LLM] {label}/{model} {last_error}")
                 continue
-            
-            if "choices" in resp_json and len(resp_json["choices"]) > 0:
-                content = resp_json["choices"][0]["message"]["content"].strip()
-                logger.info(f"[API Helper] SUCCESS with {key_label}/{model} ({len(content)} chars)")
-                return content
-            else:
-                logger.error(f"[API Helper] No choices in response from {key_label}/{model}: {str(resp_json)[:300]}")
-                last_error = f"No choices in response: {str(resp_json)[:200]}"
-                continue
-                
-        except requests.exceptions.Timeout:
-            logger.error(f"[API Helper] Timeout for {key_label}/{model}")
-            last_error = f"Timeout after 120s"
-            continue
-        except Exception as e:
-            last_error = e
-            logger.error(f"[API Helper] Exception for {key_label}/{model}: {e}")
-            _time.sleep(1)
-            continue
-            
-    raise ValueError(f"All {len(providers)} API providers failed. Last error: {last_error}")
+            logger.info(f"[LLM] {label}/{model} answered ({len(content)} chars)")
+            return content
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(f"[LLM] {label}/{model} {last_error}")
+    raise ValueError(f"All AI providers failed. Last error: {last_error}")
 
 
 # ── LangGraph Idea Generator ────────────────────────────────────────────────
@@ -2141,94 +2274,44 @@ def rate_ideas_node(ideas: list[dict]) -> list[dict]:
 
 
 
+def _keyword_api_search(keyword: str) -> dict:
+    """Same shape as keyword_data.youtube_search, from the YouTube Data API. Backup for
+    servers whose IP YouTube's results page refuses (costs 101 quota units)."""
+    def _fetch(youtube):
+        found = youtube.search().list(part="id", q=keyword, type="video", maxResults=20).execute(num_retries=0)
+        ids = [i["id"]["videoId"] for i in found.get("items", []) if i.get("id", {}).get("videoId")]
+        if not ids:
+            return []
+        resp = youtube.videos().list(part="snippet,statistics", id=",".join(ids)).execute(num_retries=0)
+        now, videos = datetime.utcnow(), []
+        for v in resp.get("items", []):
+            views = v.get("statistics", {}).get("viewCount")
+            if views is None:
+                continue
+            published = datetime.strptime(v["snippet"]["publishedAt"][:19], "%Y-%m-%dT%H:%M:%S")
+            videos.append({"title": html_decoder.unescape(v["snippet"]["title"]),
+                           "channel": v["snippet"].get("channelTitle", ""), "views": int(views),
+                           "age_days": max((now - published).days, 0), "video_id": v["id"]})
+        return videos
+    return {"estimated_results": None, "videos": _youtube_call(_fetch) or []}
+
+
 def explore_keyword_node(keyword: str) -> dict:
-    """Perform keyword research and generate related keywords, volume, and difficulty."""
-    import requests
-    import urllib.parse
-    
-    # 1. Fetch exact autocomplete suggestions
-    autocomplete_url = f"http://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={urllib.parse.quote(keyword)}"
+    """Keyword research from LIVE data only: YouTube search results (real view counts and
+    upload dates), YouTube autocomplete (real related searches) and Google Trends.
+    The AI model is not used here, so no number on the page is invented.
+    Cached for 30 minutes per keyword."""
+    key = "kw-live:v1:" + hashlib.sha256(keyword.lower().strip().encode()).hexdigest()
+    cached = cache.get(key)
+    if cached:
+        return cached
     try:
-        ac_res = _session.get(autocomplete_url, timeout=5)
-        suggestions = ac_res.json()[1][:10] if len(ac_res.json()) > 1 else []
-    except Exception as e:
-        logger.error(f"[KeywordExplore] Autocomplete failed: {e}")
-        suggestions = []
-
-    # 2. Fetch Real Search Stats using YouTube API
-    yt_keys = get_youtube_api_keys()
-    total_results = "Unknown"
-    avg_views = "Unknown"
-    
-    if yt_keys:
-        for key_idx, yt_key in enumerate(yt_keys, 1):
-            try:
-                from googleapiclient.discovery import build
-                youtube = build("youtube", "v3", developerKey=yt_key)
-                search_req = youtube.search().list(q=keyword, part="snippet", type="video", maxResults=5)
-                search_res = search_req.execute(num_retries=0)
-                
-                total_results = search_res.get("pageInfo", {}).get("totalResults", "Unknown")
-                
-                video_ids = [item["id"]["videoId"] for item in search_res.get("items", []) if "id" in item and "videoId" in item["id"]]
-                if video_ids:
-                    stats_req = youtube.videos().list(id=",".join(video_ids), part="statistics")
-                    stats_res = stats_req.execute(num_retries=0)
-                    views = [int(item["statistics"]["viewCount"]) for item in stats_res.get("items", []) if "viewCount" in item.get("statistics", {})]
-                    if views:
-                        avg_views = int(sum(views) / len(views))
-                break # Success
-            except Exception as e:
-                err_str = str(e).lower()
-                if any(k in err_str for k in ["quota", "rate", "limit", "403", "exceeded"]) and key_idx < len(yt_keys):
-                    logger.info(f"[KeywordExplore] Key {key_idx} quota/rate limited. Trying next...")
-                    continue
-                logger.error(f"[KeywordExplore] YouTube API failed: {e}")
-                break
-
-    real_data_block = f"Real YouTube Autocomplete Suggestions:\n{', '.join(suggestions) if suggestions else 'None found.'}\n\nSeed Keyword '{keyword}' Search Stats:\n- Total YouTube Search Results (Proxy for Competition): {total_results}\n- Average Views of Top 5 Videos (Proxy for Search Volume): {avg_views}"
-
-    all_sources = deep_research(keyword, "30d")
-    
-    web_block = "\n".join(
-        f"- {r['title'][:100]}\n  {r['snippet'][:200]}"
-        for r in all_sources[:15]
-    ) or "No sources found."
-
-    system_prompt = (
-        "You are an expert YouTube SEO specialist. Given a seed keyword and real research data, "
-        "generate related keyword opportunities.\n"
-        "Return ONLY a JSON object with this exact schema (no markdown formatting, no backticks):\n"
-        "{\n"
-        '  "seed_keyword": "original keyword",\n'
-        '  "search_volume": "Low | Medium | High | Very High",\n'
-        '  "search_volume_details": "e.g. 10K+ monthly searches",\n'
-        '  "competition": "Low | Medium | High",\n'
-        '  "competition_details": "e.g. High competition level",\n'
-        '  "overall_score": number 1-100,\n'
-        '  "overall_score_details": "e.g. Great opportunity",\n'
-        '  "trending_status": "Rising | Flat | Declining",\n'
-        '  "trending_details": "e.g. Increasing demand",\n'
-        '  "related_keywords": [\n'
-        '    {\n'
-        '      "keyword": "long tail variation",\n'
-        '      "search_volume": "string (e.g. 40K, 15K)",\n'
-        '      "competition": "Low | Medium | High",\n'
-        '      "overall_score": number 1-100,\n'
-        '      "difficulty": number 1-100\n'
-        '    }\n'
-        '  ]\n'
-        "}"
-    )
-    
-    human_prompt = f"Seed Keyword: {keyword}\n\nRecent Research:\n{web_block[:1000]}\n\nREAL YOUTUBE DATA:\n{real_data_block}\n\nINSTRUCTIONS:\nUse the exact Autocomplete Suggestions above to populate the 'related_keywords' array. Use the Total Results and Average Views data to ground your volume, competition, and difficulty scores."
-    
-    try:
-        content = call_groq_api_with_retries(system_prompt, human_prompt, temperature=0.5, max_tokens=1000)
-        return parse_llm_json(content, context="explore_keyword_node")
-    except Exception as e:
-        logger.error(f"[explore_keyword_node] API failed: {e}")
-        return {"error": "Failed to analyze keyword."}
+        result = keyword_data.explore_keyword(keyword, fallback_search=_keyword_api_search)
+    except Exception as exc:
+        logger.error(f"[KeywordExplore] live data failed for '{keyword}': {exc}")
+        return {"error": "Could not fetch live YouTube data for this keyword. Check your internet connection and try again."}
+    cache.set(key, result, timeout=1800)
+    return result
 
 def validate_niche_node(niche: str) -> dict:
     """Evaluate a niche for YouTube viability."""
@@ -2383,6 +2466,15 @@ class NicheResearchState(TypedDict):
     channel_niche: str          # e.g. "anti-gravity, zero-point energy, UAP propulsion"
     channel_keywords: list      # top keywords for the niche
     custom_system_prompt: str   # the full researcher persona injected into LLM
+    # channel profile — the idea writer matches the channel's own topics and title style
+    channel_name: str
+    channel_id: str             # its own uploads are dropped from the research signals
+    channel_titles: list        # the channel's own titles: most popular first, then recent
+    channel_recent_titles: list # its latest uploads: an idea must not repeat one of these
+    channel_avg_views: int      # sets what counts as "viral" for a channel of this size
+    channel_categories: list    # YouTube category ids it publishes in (e.g. '28')
+    channel_pillars: list       # content pillars from infer_channel_niche
+    channel_country: str
 
     # ── per-step raw results (REORDERED: TikTok/Instagram FIRST) ─────────────
     step1_shortform: list       # TikTok/Instagram Reels viral trends (TOP PRIORITY)
@@ -2499,17 +2591,22 @@ def ra_step2_youtube(state: NicheResearchState) -> dict:
     kw1 = keywords[1] if len(keywords) > 1 else niche
     kw2 = keywords[2] if len(keywords) > 2 else niche
 
-    yt_queries = [
-        niche, kw0, f"{kw1} 2026", f"{niche} viral",
-        f"{kw0} secrets revealed", f"{niche} trending video",
-        f"{kw1} most watched", f"{kw2} explained",
-        f"{niche} documentary", f"{kw0} tutorial"
-    ]
+    # Plain topic searches, ordered by views within the last 14 days. Suffixes like
+    # "secrets revealed" / "trending video" returned nothing or off-topic junk, and
+    # every YouTube search costs 100 quota units.
+    yt_queries = []
+    for q in [kw0, kw1, kw2] + list(keywords[3:6]) + [niche]:
+        q = str(q).strip()
+        if q and q.lower() not in {x.lower() for x in yt_queries}:
+            yt_queries.append(q)
 
     results = []
-    
-    # YouTube Data API + Tavily fallback
-    tasks = [lambda q=q: research_youtube_videos(q, 8, "7d") for q in yt_queries[:8]]
+
+    # YouTube Data API + Tavily fallback. Long-form only (4-20 min, plus 20+ min for the
+    # two main topics): of the most-viewed results without this filter, 45 of 55 were
+    # Shorts (memes, AI clips), which say little about what a long video should cover.
+    tasks = [lambda q=q: research_youtube_videos(q, 10, "14d", "medium") for q in yt_queries[:6]]
+    tasks += [lambda q=q: research_youtube_videos(q, 6, "14d", "long") for q in yt_queries[:2]]
     tasks += [lambda q=q: research_tavily(q, 4) for q in [
         f"site:youtube.com {niche} viral video 2026",
         f"most viewed youtube {niche} this month",
@@ -2527,6 +2624,12 @@ def ra_step2_youtube(state: NicheResearchState) -> dict:
         u = r.get("url", "")
         if u and u not in seen:
             seen.add(u); unique.append(r)
+    # Real views / age / subscriber numbers: what makes a topic provably viral
+    unique = enrich_youtube_evidence(unique, state.get("channel_id", ""))
+    for r in unique:
+        ev = idea_diversity.evidence_text(r)
+        if ev:
+            r["snippet"] = f"{ev}. {r.get('snippet', '')}".strip()
     logger.info(f"[ResearchAgent] Step 2 (YouTube) found {len(unique)} trending videos")
     return {"step2_youtube": unique}
 
@@ -2821,6 +2924,154 @@ def ra_aggregator(state: NicheResearchState) -> dict:
 
 
 # ── LLM Synthesizer Node ──────────────────────────────────────────────────────
+# ── Ideas from research signals ───────────────────────────────────────────────
+_RA_MAX_SEEDS = 12        # signals picked by code from all the research
+_RA_BATCH_SEEDS = 8       # signals per AI call (keeps one call inside Groq's per-minute token limit)
+_RA_MIN_FIT = 6           # 0-10: would this channel really make this video?
+
+_SEED_IDEAS_SYSTEM = (
+    "You are the content strategist for ONE specific YouTube channel. Each SIGNAL is a real video "
+    "or story that is getting attention right now. Write one video idea per signal, for THIS channel.\n"
+    "Rules:\n"
+    "- Take the TOPIC of the signal, never its wording. The title must still name the signal's concrete "
+    "subject (the product, person, place or concept), so the viewer knows what the video is about.\n"
+    "- titles: 4 different options, BEST FIRST, 35-70 characters, in the channel's own voice (see ITS TITLES). They "
+    "must sound like something a person would say, make a clear promise and create curiosity. "
+    "No clickbait cliches ('You won't believe', 'Game changer', 'The truth about', 'Explained'), "
+    "no 'X: Y' colon titles unless the channel uses them.\n"
+    "- Vary the shape: a statement, a question, a 'why' or 'how', a first-person test. At most ONE of "
+    "the 4 may be a numbered list.\n"
+    "- A signal that is only a search phrase shows what people look up. Write about that interest and do "
+    "not assume a new film, product or event exists.\n"
+    "- NEVER invent facts: no prices, numbers, records, test results or quotes that are not in the signal. "
+    "Do not claim the creator already did or found something specific.\n"
+    "- Never reuse one of ITS TITLES or a topic from RECENT UPLOADS.\n"
+    "- channel_fit: 0-10, honestly: would this channel really make this video? An exam answer key on a "
+    "science channel is 0. Be strict.\n"
+    "- same_topic_as: the number of an earlier signal about the same product, event or story "
+    "('iPhone 20' and 'iPhone XX' are the same), else 0.\n"
+    "- hook: the first 2 sentences spoken in the video. core_angle: one sentence, what this video says "
+    "that the signal does not. description: 2 sentences.\n"
+    "- seo_keywords: 4 phrases people really search. best_format: Short, Standard or Deep Dive. "
+    "risk_level: Low, Medium or High.\n"
+    'Return ONLY JSON: {"ideas":[{"signal":1,"channel_fit":8,"same_topic_as":0,"titles":["","","",""],"hook":"",'
+    '"core_angle":"","description":"","seo_keywords":["","","",""],"best_format":"Standard","risk_level":"Low"}]}'
+)
+
+
+def _ra_channel_context(state: dict, niche_set: set, yt_style: str) -> dict:
+    """Everything the idea writer needs to know about the channel."""
+    titles  = state.get("channel_titles") or []
+    pillars = [p for p in (state.get("channel_pillars") or []) if isinstance(p, str)]
+    profile = idea_diversity.channel_profile(titles, niche_set, pillars)
+    logger.info(f"[Synthesizer] Channel profile: {len(profile['examples'])} own titles | "
+                f"themes={sorted(profile['themes'])[:12]} | style={profile['style'] or 'n/a'}")
+    return {
+        "niche":    state["channel_niche"],
+        "keywords": state.get("channel_keywords") or [],
+        "name":     (state.get("channel_name") or "").strip(),
+        "pillars":  pillars,
+        "country":  (state.get("channel_country") or "").strip(),
+        "profile":  profile,
+        "tone_ref": yt_style,
+        # its latest uploads: a new idea must not be one of these again
+        "recent":   [html_decoder.unescape(t) for t in (state.get("channel_recent_titles") or titles)[:30]],
+    }
+
+
+def _ra_ideas_from_seeds(seeds: list, ctx: dict, avoid: list, notes: dict) -> dict:
+    """One AI call: an idea for every signal. Returns {position in seeds: idea}."""
+    profile = ctx["profile"]
+    lines = [f"CHANNEL: {ctx['name'] + ' - ' if ctx['name'] else ''}{ctx['niche']}",
+             f"TOPICS: {', '.join(ctx['pillars'] or [str(k) for k in ctx['keywords'][:6]])}"]
+    if ctx["country"]:
+        lines.append(f"AUDIENCE COUNTRY: {ctx['country']}")
+    if profile["examples"]:
+        lines.append("ITS TITLES (most watched first):\n" + "\n".join(f"- {t}" for t in profile["examples"][:12]))
+        lines.append("RECENT UPLOADS (do not repeat these topics):\n" + "\n".join(f"- {t}" for t in ctx["recent"][:12]))
+    # (profile["style"] is left out: its examples, '5 ...' and '99% of ...', were copied into titles)
+    if avoid:
+        lines.append("ALREADY CHOSEN (different topics only):\n" + "\n".join(f"- {t}" for t in avoid))
+    for i, seed in enumerate(seeds, 1):
+        snippet = re.sub(r"\s+", " ", seed.get("snippet", "") or "")[:260]
+        note = notes.get(seed["_seed_title"])
+        lines.append(f"SIGNAL {i}: {seed['_seed_title']}\n  details: {snippet or 'n/a'}"
+                     + (f"\n  your last titles were refused: {note}" if note else ""))
+    try:
+        out = parse_llm_json(call_groq_api_with_retries(
+            _SEED_IDEAS_SYSTEM, "\n\n".join(lines) + "\n\nWrite the ideas as JSON.",
+            temperature=0.7, max_tokens=3500, require_json=True), context="seed_ideas")
+    except Exception as exc:
+        logger.warning(f"[Synthesizer] Idea writing failed: {exc}")
+        return {}
+    found = {}
+    for idea in (out.get("ideas") or []) if isinstance(out, dict) else []:
+        try:
+            pos = int(idea.get("signal")) - 1
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not 0 <= pos < len(seeds) or pos in found:
+            continue
+        seed = seeds[pos]
+        platform = idea_diversity.platform_of(seed.get("url", ""), seed.get("_step", "Web"))
+        # "Why trending" is built from the real numbers, never written by the model
+        proof = idea_diversity.evidence_text(seed)
+        by = f" by {seed['_channel']}" if seed.get("_channel") else ""
+        where = "YouTube Shorts" if seed.get("_short") else platform
+        idea["why_trending"] = (f"{'Proven' if idea_diversity.is_proven(seed) else 'Spotted'} on {where}: "
+                                f"“{seed['_seed_title']}”{by}" + (f" got {proof}." if proof else "."))
+        idea["trend_sources"] = [{"platform": platform, "title": seed["_seed_title"], "url": seed.get("url", "")}]
+        idea["_seed_title"] = seed["_seed_title"]
+        found[pos] = idea
+    return found
+
+
+def _ra_title_problem(title: str, idea: dict, ctx: dict, seed_title: str, kept: list) -> str:
+    """Why a candidate title cannot be used ('' = it can). Checked on the FINAL title,
+    so a title can no longer turn into a copy or a duplicate after the checks ran."""
+    profile, bg = ctx["profile"], ctx["profile"]["background"]
+    if not (20 <= len(title) <= 80):
+        return "length"
+    if not idea_diversity._looks_english(title):
+        return "not English"
+    if "2025" in title or idea_diversity._SOCIAL_POST.search(title):
+        return "junk"
+    if idea_diversity.overlap(title, seed_title) >= 0.5:
+        return "copies the source"
+    if seed_title and not idea_diversity.shares_subject(title, seed_title):
+        return "drifted away from the signal"
+    if any(idea_diversity.copies(title, t) for t in profile["examples"]):
+        return "copies one of the channel's titles"
+    recent = next((t for t in ctx["recent"] if idea_diversity.is_duplicate(title, t, bg)), None)
+    if recent:
+        return f"channel just made '{recent[:40]}'"
+    probe = {"title": title, "core_angle": idea.get("core_angle", "")}
+    same = next((k["title"] for k in kept if idea_diversity.is_same_idea(probe, k, bg)), None)
+    if same:
+        return f"same topic as '{same[:40]}'"
+    return ""
+
+
+def _ra_pick_title(idea: dict, ctx: dict, seed: dict, kept: list) -> tuple:
+    """(best usable title, '') or (None, why every option was refused)."""
+    options = idea.get("titles") if isinstance(idea.get("titles"), list) else [idea.get("title")]
+    facts = f"{seed['_seed_title']} {seed.get('snippet', '')}"
+    usable, reasons = [], []
+    for order, option in enumerate(options):
+        if not isinstance(option, str):
+            continue
+        t = idea_diversity.strip_title_junk(option.strip(' "\'*'))
+        problem = _ra_title_problem(t, idea, ctx, seed["_seed_title"], kept)
+        if not problem and idea_diversity.invented_numbers(t, facts):
+            problem = "contains a number that is not in the signal"
+        if problem:
+            reasons.append(problem)
+        else:
+            # the model lists its best option first; only vague wording overrules that
+            usable.append((not idea_diversity._VAGUE_TITLE.search(t), -order, t))
+    return (max(usable)[2], "") if usable else (None, "; ".join(dict.fromkeys(reasons)) or "no title")
+
+
 def ra_synthesizer(state: NicheResearchState) -> dict:
     logger.info("[ResearchAgent] SYNTHESIZER — Generating 5 best viral video ideas")
     custom_prompt = state.get("custom_system_prompt", "")
@@ -2874,13 +3125,16 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "1. GROUND EVERY IDEA IN A REAL TREND: Each idea MUST be directly inspired by a specific trend, video type, or viral topic found in the research data (Section A). Do NOT invent trends.\n"
         "2. TITLES MUST BE SPECIFIC & WIDELY APPLICABLE — NOT GENERIC:\n"
-        "   ❌ BAD (too generic): 'Unlocking Dark Psychology Secrets' / 'Stoicism for Modern Life' / 'The Power of Zen'\n"
-        "   ❌ BAD (first person): 'I Tested 3 Tricks' / 'My Journey to Stoicism' (DO NOT use 'I', 'My', 'Me')\n"
-        "   ✅ GOOD (specific + universal): 'The Dark Psychology Trick Navy SEALs Use to Stay Calm' / 'How 30 Days of Stoicism Changes the Brain' / 'The Zen Routine That Cures Anxiety in 7 Days'\n"
-        "   GOOD titles are: specific, result-driven, curiosity-triggering, objectively framed (3rd person), based on a specific viral angle from the research.\n"
+        "   ❌ BAD (too generic): 'Unlocking [Niche] Secrets' / '[Niche] for Modern Life' / 'The Power of [Niche]'\n"
+        "   ✅ MATCH THE CHANNEL: write titles the way the CHANNEL'S OWN TITLES are written (voice, length, numbers, emojis).\n"
+        "   ✅ GOOD patterns (fill them from THIS channel's niche and the research, never copy the brackets): "
+        "'The [Specific Technique] [Group Named in the Research] Use to [Concrete Result]' / "
+        "'How [Number] Days of [Specific Practice] Changes [Specific Outcome]' / "
+        "'The [Niche] Routine That [Fixes Specific Problem] in [Timeframe]'\n"
+        "   GOOD titles are: specific, result-driven, curiosity-triggering, in the channel's own voice, based on a specific viral angle from the research.\n"
         "3. NO GENERIC OPENERS: Never start a title with 'Top', 'Ultimate Guide', 'The Power of', '[Niche] for Beginners', '[Niche] Secrets'.\n"
         "4. CITE SOCIAL LINKS: Each idea's trend_sources MUST include at least 1 TikTok or Instagram URL from Section A.\n"
-        "5. WHY_TRENDING: Must name the SPECIFIC TikTok/Instagram trend or viral angle that inspired this idea (e.g. 'TikTok creators doing 30-day stoicism challenges are getting 2-5M views').\n"
+        "5. WHY_TRENDING: Must name the SPECIFIC TikTok/Instagram trend or viral angle that inspired this idea (e.g. 'TikTok creators doing 30-day [niche] challenges are getting 2-5M views').\n"
         "6. YEAR: Never write '2025'. Use '2026' or no year.\n"
         "7. RECENCY: Ideas must feel fresh and timely — tied to something happening NOW in the niche.\n\n"
         "Return ONLY valid JSON, no markdown, no backticks:\n"
@@ -2898,7 +3152,8 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
     human_prompt = (
         f"CHANNEL NICHE: {niche}\n"
         f"KEYWORDS: {', '.join(keywords[:6])}\n"
-        f"CHANNEL STYLE (match this tone/format, DO NOT replicate existing titles):\n{yt_style}\n\n"
+        f"CHANNEL'S OWN TITLES (match this voice/format, DO NOT replicate them):\n"
+        f"{chr(10).join('- ' + html_decoder.unescape(t) for t in (state.get('channel_titles') or [])[:10]) or yt_style}\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🔥 SECTION A — TIKTOK & INSTAGRAM TREND INTELLIGENCE ({social_count} signals, {intel_count} trend articles)\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -2916,6 +3171,19 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
         f"Each idea must cite at least 1 TikTok or Instagram URL in trend_sources.\n"
         f"Return JSON only."
     )
+
+    niche_set   = idea_diversity.niche_terms(niche, keywords)
+    used_social = set()
+
+    def _pick_social(title: str, must_match: bool):
+        cands = [c for c in (real_links + intel_items + constructed)
+                 if c.get("url", "").startswith("http") and c["url"] not in used_social]
+        sig, _ = idea_diversity.topic_signature(title, niche_set)
+        need = 2 if must_match and len(sig) >= 2 else 1
+        for c in cands:
+            if len(sig & set(idea_diversity.words(c.get("title", "")))) >= need:
+                return c
+        return None if must_match or not cands else cands[0]
 
     def _clean_ideas(ideas: list) -> list:
         """Normalize and validate idea objects."""
@@ -2956,14 +3224,13 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
                 for s in sources if isinstance(s, dict)
             )
             if not has_social:
-                # Prefer: real TikTok/IG link > trend intel item > constructed link
-                best_source = None
-                for candidate in (real_links + intel_items + constructed):
-                    u = candidate.get("url", "")
-                    if u.startswith("http"):
-                        best_source = candidate
-                        break
+                # Add a TikTok/IG link only if one is about the same topic as this idea,
+                # and never the same link for two ideas (it used to give every idea the
+                # first link in the list). An idea with no sources at all gets the next
+                # unused one so it still shows where the agent looked.
+                best_source = _pick_social(idea.get("title", ""), must_match=bool(sources))
                 if best_source:
+                    used_social.add(best_source["url"])
                     platform = "TikTok" if "tiktok.com" in best_source.get("url", "") else "Instagram"
                     sources.insert(0, {
                         "platform": platform,
@@ -3000,8 +3267,112 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
             idea["rank"] = i + 1
         return cleaned[:5]
 
-    # ── Attempt 1: require_json=False (more compatible across models) ─────────
+    def _good_title(t) -> bool:
+        return (isinstance(t, str) and len(t) > 20 and not t.startswith("[")
+                and "search volume" not in t.lower())
+
+    # ── One idea per DISTINCT, proven research signal ─────────────────────────
+    # Asked to read everything and pick 5 ideas itself, a model drifts to the same
+    # topic or repeats the channel's own videos. Code picks the signals (real views,
+    # right category, different topics); the model only writes the ideas for them.
+    ctx        = _ra_channel_context(state, niche_set, yt_style)
+    # 'life' in 2+ titles is not a topic: it let "Squid Game Island in Real Life" through
+    themes     = ctx["profile"]["themes"] - idea_diversity.broad_stems()
+    # "Viral" relative to this channel: 5% of its average views (at least 20K)
+    min_views  = max(idea_diversity.MIN_VIRAL_VIEWS, int((state.get("channel_avg_views") or 0) * 0.05))
+    # Broad channel words ('tech', 'iphone') are shared by every idea and ignored when
+    # comparing topics; specific ones ('duo' in 'iPhone Duo') must still tell ideas apart.
+    specific   = idea_diversity.specific_topic_words(
+        idea_diversity.channel_search_terms(state.get("channel_titles") or []))
+    background = ctx["profile"]["background"] - specific
+    ctx["profile"]["background"] = background
+
+    def _fit_ok(idea: dict) -> bool:
+        """Critic: drop ideas that touch none of the channel's topics."""
+        if not themes:
+            return True
+        return idea_diversity.channel_fit(idea, niche_set, themes) > 0
+
+    def _same_as_kept(idea: dict, kept: list):
+        return next((k["title"] for k in kept
+                     if idea_diversity.is_same_idea(idea, k, background)), None)
+
+    seeds = idea_diversity.select_seeds(all_src, niche_set, k=_RA_MAX_SEEDS, themes=themes or None,
+                                        background=background, avoid_titles=ctx["recent"],
+                                        min_views=min_views,
+                                        categories=set(state.get("channel_categories") or []),
+                                        target_avg=int(state.get("channel_avg_views") or 0))
+    logger.info(f"[Synthesizer] {len(seeds)} distinct on-channel seed signals (viral bar {min_views:,} views):")
+    for s in seeds:
+        logger.info(f"[Synthesizer]   • {s['_seed_title'][:70]} [{s.get('_step', '')}] "
+                    f"{idea_diversity.evidence_text(s) or 'no view numbers'}")
     ideas, trend_summary = [], ""
+
+    def _keep(idea: dict, seed: dict) -> str:
+        """Check one written idea and keep it. Returns why it was refused ('' = kept)."""
+        fit = idea.get("channel_fit")
+        if isinstance(fit, (int, float)) and fit < _RA_MIN_FIT:
+            return "not a video this channel would make"
+        if not seed.get("_category_match") and not _fit_ok(idea):
+            return "off the channel's topics"
+        title, why = _ra_pick_title(idea, ctx, seed, ideas)
+        if not title:
+            return why
+        idea["title"] = title
+        # Rank: proven views first, then channel fit
+        fit_pct = 10 * fit if isinstance(fit, (int, float)) else 60
+        proof = idea_diversity.evidence_points(seed, target_avg=int(state.get("channel_avg_views") or 0)) or 0
+        proof_pct = min(100, 40 + proof * 6) if idea_diversity.is_proven(seed) else 40
+        idea["viral_score"] = round(0.45 * max(0, min(fit_pct, 100)) + 0.55 * proof_pct)
+        ideas.append(idea)
+        return ""
+
+    # Round 1 writes ideas for the best signals; round 2 covers the unused ones and gives
+    # refused signals one more try, told what was wrong. Two calls at most per run.
+    pending, notes = list(seeds), {}
+    for _round in range(2):
+        batch, pending = pending[:_RA_BATCH_SEEDS], pending[_RA_BATCH_SEEDS:]
+        if not batch or len(ideas) >= 5:
+            break
+        kept_here = set()
+        written = _ra_ideas_from_seeds(batch, ctx, [i["title"] for i in ideas], notes)
+        def _strength(i):          # proven views first, then how well it fits the channel
+            fit = (written.get(i) or {}).get("channel_fit")
+            return idea_diversity.is_proven(batch[i]), fit if isinstance(fit, (int, float)) else 0
+        for i in sorted(range(len(batch)), key=_strength, reverse=True):
+            seed = batch[i]
+            if len(ideas) >= 5:
+                break
+            idea = written.get(i)
+            if idea and idea.get("same_topic_as") in kept_here:
+                logger.info(f"[Synthesizer] Refused idea for '{seed['_seed_title'][:50]}': same topic as a kept signal")
+                continue
+            why = _keep(idea, seed) if idea else "no idea was written"
+            if not why:
+                kept_here.add(i + 1)
+            if why:
+                logger.info(f"[Synthesizer] Refused idea for '{seed['_seed_title'][:50]}': {why}")
+                if not why.startswith(("not a video", "off the")):
+                    notes[seed["_seed_title"]] = why
+                    pending.append(seed)
+    logger.info(f"[Synthesizer] Kept {len(ideas)} distinct, on-channel ideas")
+
+    if len(ideas) >= 3:
+        final = _clean_ideas(ideas)
+        who = ctx["name"] or niche
+        trend_summary = (
+            f"Fresh signals the agent matched to {who} this run: "
+            + "; ".join(i["_seed_title"] for i in final if i.get("_seed_title")) + "."
+        )
+        for i in final:
+            i.pop("_seed_title", None)
+        logger.info(f"[ResearchAgent] Synthesizer SUCCESS — {len(final)} ideas")
+        return {"raw_ideas": final, "trend_summary": trend_summary}
+
+    # ── Fallback: too few usable signals → one batch call, then de-duplicate ──
+    logger.warning("[Synthesizer] Too few seeded ideas — falling back to the single batch prompt")
+    seeded = ideas
+    ideas = []
     try:
         logger.info("[ResearchAgent] Synthesizer attempt 1 (require_json=False)")
         content = call_groq_api_with_retries(
@@ -3040,17 +3411,40 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
             if isinstance(idea.get("core_angle"), str):
                 idea["core_angle"] = idea["core_angle"].replace("2025", "2026")
 
-        good = [i for i in ideas if i.get("title") and not i["title"].startswith("[")
-                and "search volume" not in i["title"].lower() and len(i.get("title","")) > 20]
+        good = [i for i in ideas if isinstance(i, dict) and _good_title(i.get("title"))]
         if len(good) < len(ideas) // 2:
             logger.warning(f"[ResearchAgent] Low quality titles detected ({len(good)}/{len(ideas)})")
-        ideas = good if good else ideas
+        ideas = good if good else [i for i in ideas if isinstance(i, dict)]
+
+    # Keep the seeded ideas, then add batch ideas only if they are new topics
+    merged = list(seeded)
+    for idea in ideas:
+        if not isinstance(idea.get("title"), str):
+            continue
+        if _same_as_kept(idea, merged):
+            logger.info(f"[Synthesizer] Dropped batch duplicate '{idea['title'][:60]}'")
+            continue
+        if not _fit_ok(idea) and len(merged) >= 1:
+            logger.info(f"[Synthesizer] Dropped off-channel batch idea '{idea['title'][:60]}'")
+            continue
+        # Same title checks as the seeded path: the batch prompt shows the channel's own
+        # titles and the model sometimes hands one back ('The Man Who Accidentally Killed
+        # the Most People in History' for Veritasium)
+        idea["title"] = idea_diversity.strip_title_junk(idea["title"].strip(' "\''))
+        problem = _ra_title_problem(idea["title"], idea, ctx, "", merged)
+        if problem:
+            logger.info(f"[Synthesizer] Dropped batch idea ({problem}): '{idea['title'][:60]}'")
+            continue
+        merged.append(idea)
+    ideas = merged
 
     if not ideas:
         logger.error("[ResearchAgent] SYNTHESIZER FAILED — no ideas generated")
         raise ValueError("Synthesizer produced no ideas after 2 attempts. Check API keys and quotas.")
 
     final = _clean_ideas(ideas)
+    for i in final:
+        i.pop("_seed_title", None)
     logger.info(f"[ResearchAgent] Synthesizer SUCCESS — {len(final)} ideas")
     return {"raw_ideas": final, "trend_summary": trend_summary}
 
@@ -3240,6 +3634,10 @@ def research_agent_route():
         channel_niche=channel_niche,
         channel_keywords=channel_keywords,
         custom_system_prompt=custom_prompt,
+        channel_name="",
+        channel_titles=[],
+        channel_pillars=[],
+        channel_country="",
         step1_shortform=[],  # TikTok/Instagram FIRST
         step2_youtube=[],
         step3_trends=[],
@@ -3530,6 +3928,156 @@ def views_trend():
 
 
 
+CHART_COLORS = ["#ff2a2a", "#a855f7", "#00d2ff", "#fbbf24", "#4ade80", "#f97316", "#ff5555"]
+
+
+def build_content_distribution(titles: list[str], colors: list[str] = CHART_COLORS,
+                               channel_name: str = "") -> dict:
+    """Group a channel's video titles into 3-5 themes for the pie chart.
+
+    1. One model call names the themes and, for each, lists keywords copied from the
+       titles themselves (works for Hindi/Hinglish titles too).
+    2. Code assigns every title to the theme whose keywords it contains — so the slices
+       are real video counts, not numbers the model guessed.
+    If the call fails or its themes cover fewer than half the titles, titles are grouped by their most common topic words instead.
+    Returns {"distribution": [...], "method": "model" | "keywords"}.
+    """
+    titles = [html_decoder.unescape(t).strip() for t in titles if t and t.strip()][:50]
+    if not titles:
+        return {"distribution": [], "method": "none"}
+    name_words = {w.lower() for w in re.findall(r"[A-Za-z]+", channel_name or "")}
+    numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(titles))
+    try:
+        out = parse_llm_json(call_groq_api_with_retries(
+            "You are a YouTube content analyst. Group a channel's video titles into 3 to 5 "
+            "main themes. For each theme give:\n"
+            "- name: 1-3 English words, specific to this channel (e.g. 'Getting Your Ex Back', "
+            "'Dating Advice'), never 'Other'.\n"
+            "- keywords: 3-8 words or short phrases COPIED EXACTLY from the titles (keep the "
+            "titles' own language and spelling) that mark a title as belonging to that theme.\n"
+            "Return ONLY JSON: {\"themes\": [{\"name\": \"...\", \"keywords\": [\"...\"]}]}",
+            f"Titles:\n{numbered}", temperature=0.2, max_tokens=700, require_json=True), context="content_themes")
+        themes, seen = [], set()
+        for th in out.get("themes", []) if isinstance(out, dict) else []:
+            if not isinstance(th, dict):
+                continue
+            name = re.sub(r"\s+", " ", str(th.get("name", ""))).strip(" .-").title()[:30]
+            kws = [str(k).strip() for k in th.get("keywords", []) if str(k).strip()
+                   and str(k).strip().lower() not in name_words]
+            if name and kws and name.lower() not in seen and name.lower() not in ("other", "misc"):
+                seen.add(name.lower())
+                themes.append({"name": name, "keywords": kws[:10]})
+        counts = idea_diversity.assign_by_keywords(titles, themes)
+        covered = len(titles) - counts.get("Other", 0)
+        if len([n for n in counts if n != "Other"]) < 2 or covered < len(titles) / 2:
+            raise ValueError(f"themes cover only {covered}/{len(titles)} titles: {[t['name'] for t in themes]}")
+        logger.info(f"[ContentDistribution] model themes: {counts}")
+        return {"distribution": idea_diversity.to_distribution(counts, colors), "method": "model"}
+    except Exception as exc:
+        logger.warning(f"[ContentDistribution] Model grouping not used ({exc}) — keyword groups instead")
+        counts = idea_diversity.keyword_clusters(titles, exclude=name_words)
+        return {"distribution": idea_diversity.to_distribution(counts, colors), "method": "keywords"}
+
+
+@app.route("/api/channel-overview", methods=["POST"])
+@limiter.limit("20 per minute")
+def channel_overview():
+    """Fast channel lookup for the Channel Analyzer dashboard (YouTube API only, no AI).
+    The dashboard used to call /analyze, which runs the whole multi-minute Trending
+    Ideas pipeline just to read the channel's stats."""
+    data = request.get_json(force=True) or {}
+    channel_url = (data.get("channel_url") or "").strip()
+    if not channel_url:
+        return jsonify({"error": "channel_url is required"}), 400
+    try:
+        info = scrape_channel_page(channel_url)
+    except Exception as exc:
+        traceback.print_exc()
+        return jsonify({"error": f"Could not load this channel: {exc}"}), 502
+    if not info or not info.get("channel_id"):
+        return jsonify({"error": "Channel not found. Check the URL and try again."}), 404
+    return jsonify({"channel": info})
+
+
+@app.route("/api/content-distribution", methods=["POST"])
+@limiter.limit("20 per minute")
+def content_distribution_route():
+    """Theme breakdown of a channel's video titles (see build_content_distribution)."""
+    data = request.get_json(force=True) or {}
+    titles = [t for t in (data.get("titles") or []) if isinstance(t, str)]
+    if not titles:
+        return jsonify({"error": "titles is required"}), 400
+    return jsonify(build_content_distribution(titles, channel_name=str(data.get("channel_name") or "")))
+
+
+def _iso_seconds(duration: str) -> int:
+    m = re.match(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
+    if not m:
+        return 0
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
+
+
+def _video_card(v: dict, kind: str) -> dict:
+    snippet = v.get("snippet", {})
+    desc = (snippet.get("description") or "").strip()
+    vid = v.get("id", "")
+    return {
+        "title": snippet.get("title", ""),
+        "description": desc if len(desc) <= 150 else desc[:150].rstrip() + "…",
+        "views": int(v.get("statistics", {}).get("viewCount", 0)),
+        "tags": snippet.get("tags", [])[:5],
+        "published": (snippet.get("publishedAt") or "")[:10],
+        "video_id": vid,
+        "url": f"https://www.youtube.com/shorts/{vid}" if kind == "short" else f"https://www.youtube.com/watch?v={vid}",
+        "kind": kind,
+    }
+
+
+def _most_viewed_in_playlist(youtube, playlist_id: str, max_pages: int = 1):
+    """The most-viewed video in a playlist, or None if the playlist is missing/empty.
+    Quota errors are re-raised so the caller can fail over to the next API key."""
+    ids, token = [], None
+    for _ in range(max_pages):
+        kwargs = {"part": "contentDetails", "playlistId": playlist_id, "maxResults": 50}
+        if token:
+            kwargs["pageToken"] = token
+        try:
+            resp = youtube.playlistItems().list(**kwargs).execute(num_retries=0)
+        except HttpError as exc:
+            if getattr(exc.resp, "status", None) == 403:
+                raise  # quota / key problem: let the caller switch API keys
+            return None  # 404 playlistNotFound, 400 invalid id: this channel has no such playlist
+        ids += [i["contentDetails"]["videoId"] for i in resp.get("items", [])
+                if i.get("contentDetails", {}).get("videoId")]
+        token = resp.get("nextPageToken")
+        if not token:
+            break
+    best = None
+    for i in range(0, len(ids), 50):
+        items = youtube.videos().list(part="snippet,statistics", id=",".join(ids[i:i + 50])).execute(num_retries=0)
+        for v in items.get("items", []):
+            if best is None or int(v["statistics"].get("viewCount", 0)) > int(best["statistics"].get("viewCount", 0)):
+                best = v
+    return best
+
+
+def find_most_viral(youtube, channel_id: str, recent_items: list) -> tuple:
+    """(top long-form video, top Short) as cards for the Channel Analyzer."""
+    tail = channel_id[2:]
+    top_video = (_most_viewed_in_playlist(youtube, "UULP" + tail)
+                 or _most_viewed_in_playlist(youtube, "UULF" + tail, max_pages=10))
+    top_short = (_most_viewed_in_playlist(youtube, "UUPS" + tail)
+                 or _most_viewed_in_playlist(youtube, "UUSH" + tail, max_pages=10))
+    if top_video is None:
+        # Last resort: the 50 recent uploads. Over 3 minutes cannot be a Short.
+        long_ones = [v for v in recent_items if _iso_seconds(v.get("contentDetails", {}).get("duration")) > 180]
+        if long_ones:
+            top_video = max(long_ones, key=lambda v: int(v["statistics"].get("viewCount", 0)))
+    return (_video_card(top_video, "video") if top_video else None,
+            _video_card(top_short, "short") if top_short else None)
+
+
 @app.route("/api/channel-insights", methods=["POST"])
 @limiter.limit("10 per minute")
 def channel_insights():
@@ -3577,7 +4125,7 @@ def channel_insights():
                 return jsonify({"error": "No videos found for this channel."}), 404
 
             videos_resp = youtube.videos().list(
-                part="snippet,statistics",
+                part="snippet,statistics,contentDetails",
                 id=",".join(video_ids)
             ).execute(num_retries=0)
 
@@ -3599,104 +4147,42 @@ def channel_insights():
                 day_views[day_of_week].append(v["views"])
                 
             engagement_data = []
-            days = ["M", "T", "W", "T", "F", "S", "S"]
+            days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
             colors = ["#ff2a2a", "#a855f7", "#00d2ff", "#fbbf24", "#4ade80", "#f97316", "#ff5555"]
             for i in range(7):
                 avg = sum(day_views[i]) / len(day_views[i]) if day_views[i] else 0
                 engagement_data.append({
                     "name": days[i],
+                    "day": day_names[i],
                     "value": int(avg),
+                    "videos": len(day_views[i]),
                     "color": colors[i]
                 })
                 
-            # Build content distribution using LLM thematic clustering
-            content_distribution = []
-            if videos:
-                titles = [v['title'] for v in videos]
-                system_prompt = (
-                    "You are an expert content analyst. Analyze the following list of YouTube video titles and categorize them into 3 to 5 high-level, meaningful thematic topics (e.g., 'True Crime', 'Tutorials', 'Internet Mysteries', 'Vlogs').\n"
-                    "Do NOT use simple individual words unless they represent a clear genre. Group the videos by these themes.\n"
-                    "Return EXACTLY a JSON array of objects, where each object has a 'name' (the topic/theme string) and a 'count' (number of videos that fall into this theme).\n"
-                    "The sum of counts should roughly equal the total number of titles provided, but it's okay if some don't fit perfectly. Just pick the dominant themes.\n"
-                    "Return only raw JSON. Example: [{\"name\": \"Tech Reviews\", \"count\": 12}, {\"name\": \"Tutorials\", \"count\": 5}]"
-                )
-                human_prompt = f"Total Videos: {len(titles)}\nTitles:\n" + "\n".join(f"- {t}" for t in titles[:50])
-                
-                try:
-                    content = call_groq_api_with_retries(system_prompt, human_prompt, temperature=0.3, max_tokens=500)
-                    result = parse_llm_json(content, context="content_distribution")
-                    if isinstance(result, list) and result:
-                        # Normalize into percentages and add colors
-                        total_count = sum(item.get("count", 0) for item in result)
-                        if total_count > 0:
-                            distribution = []
-                            for item in result:
-                                count = item.get("count", 0)
-                                if count > 0:
-                                    percentage = round((count / total_count) * 100)
-                                    distribution.append({
-                                        "name": str(item.get("name", "Unknown")).title(),
-                                        "value": percentage,
-                                        "count": count
-                                    })
-                            
-                            # Normalize to exactly 100%
-                            if distribution:
-                                distribution.sort(key=lambda x: x["value"], reverse=True)
-                                total_pct = sum(d["value"] for d in distribution)
-                                if total_pct != 100:
-                                    distribution[0]["value"] += (100 - total_pct)
-                                    
-                                for i, item in enumerate(distribution):
-                                    item["color"] = colors[i % len(colors)]
-                                
-                                content_distribution = distribution
-                except Exception as e:
-                    logger.error(f"[Views Trend] Failed to generate thematic distribution: {e}")
+            # Content distribution is NOT built here: it needs an AI call. The dashboard asks for it separately
+            # (/api/content-distribution) after the stats are on screen.
 
-            if not content_distribution:
-                content_distribution = [{"name": "Content Analysis Unavailable", "value": 100, "color": "#00d2ff"}]
-
-            # Fetch Most Viral Video
-            viral_video = None
+            # Most viral long-form video and most viral Short, kept apart
+            # (YouTube's own Videos → Popular tab also leaves Shorts out).
             try:
-                top_search = youtube.search().list(
-                    part="id", channelId=channel_id, order="viewCount", type="video", maxResults=1
-                ).execute(num_retries=0)
-                if top_search.get("items"):
-                    top_video_id = top_search["items"][0]["id"]["videoId"]
-                    top_vid_resp = youtube.videos().list(
-                        part="snippet,statistics", id=top_video_id
-                    ).execute(num_retries=0)
-                    if top_vid_resp.get("items"):
-                        top_v = top_vid_resp["items"][0]
-                        viral_video = {
-                            "title": top_v["snippet"].get("title", ""),
-                            "description": top_v["snippet"].get("description", "")[:150] + "...",
-                            "views": int(top_v["statistics"].get("viewCount", 0)),
-                            "tags": top_v["snippet"].get("tags", [])[:5]
-                        }
-            except Exception as e:
-                logger.error("Failed to fetch viral video:", e)
-
-            if not viral_video and videos_resp.get("items"):
-                try:
-                    top_v = max(videos_resp.get("items", []), key=lambda x: int(x["statistics"].get("viewCount", 0)))
-                    viral_video = {
-                        "title": top_v["snippet"].get("title", ""),
-                        "description": top_v["snippet"].get("description", "")[:150] + "...",
-                        "views": int(top_v["statistics"].get("viewCount", 0)),
-                        "tags": top_v["snippet"].get("tags", [])[:5]
-                    }
-                except Exception as e:
-                    logger.error("Fallback viral video failed:", e)
+                viral_video, viral_short = find_most_viral(youtube, channel_id, videos_resp.get("items", []))
+            except HttpError as exc:
+                if getattr(exc.resp, "status", None) == 403:
+                    raise  # quota: the outer handler retries with the next key
+                logger.warning(f"[ChannelInsights] most-viral lookup failed: {exc}")
+                viral_video, viral_short = None, None
+            except Exception as exc:
+                # Never let this card take the rest of the insights down with it
+                logger.warning(f"[ChannelInsights] most-viral lookup failed: {exc}")
+                viral_video, viral_short = None, None
 
             return jsonify({
                 "engagement_data": engagement_data,
-                "content_distribution": content_distribution,
                 "videos": videos,
-                "viral_video": viral_video
-        })
+                "viral_video": viral_video,
+                "viral_short": viral_short,
+            })
 
         except Exception as exc:
             err_str = str(exc).lower()
@@ -3718,9 +4204,6 @@ def analyze():
     """
     Legacy endpoint — redirects to /api/trending-ideas for backward compatibility.
     """
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return jsonify({"error": "Groq API Key is missing. Add GROQ_API_KEY to your .env file."}), 400
 
     data = request.get_json(force=True)
     channel_url = data.get("channel_url", "").strip()
@@ -3732,9 +4215,44 @@ def analyze():
     return trending_ideas()
 
 
+_TRENDING_INFLIGHT: dict = {}
+_TRENDING_INFLIGHT_LOCK = threading.Lock()
+
+
+def _trending_cache_key(raw_input: str, timeframe: str) -> str:
+    # v4: one idea per signal, matched to the channel's topics, titles restyled in its voice
+    return "trending:api-v1:" + hashlib.sha256(f"{raw_input}|{timeframe}".encode()).hexdigest()
+
+
 @app.route("/api/trending-ideas", methods=["POST"])
 @limiter.limit("3 per minute")
 def trending_ideas():
+    """If the same channel + timeframe is already being researched (double click,
+    second tab), wait for that run and return its cached result instead of starting
+    a second pipeline that spends the API quota twice."""
+    data      = request.get_json(force=True) or {}
+    raw_input = (data.get("channel_url") or data.get("niche") or "").strip()
+    timeframe = (data.get("timeframe") or "28d").strip()
+    key = _trending_cache_key(raw_input, timeframe if timeframe in TIMEFRAME_MAP else "28d")
+
+    with _TRENDING_INFLIGHT_LOCK:
+        event = _TRENDING_INFLIGHT.get(key)
+        owner = event is None
+        if owner:
+            event = _TRENDING_INFLIGHT[key] = threading.Event()
+    if not owner:
+        logger.info(f"[TrendingIdeas] Same request already running for '{raw_input[:60]}' — waiting for it")
+        event.wait(timeout=_RESEARCH_TIMEOUT_SECONDS + 120)
+        return _trending_ideas_impl(data)   # cache hit if the first run succeeded
+    try:
+        return _trending_ideas_impl(data)
+    finally:
+        with _TRENDING_INFLIGHT_LOCK:
+            _TRENDING_INFLIGHT.pop(key, None)
+        event.set()
+
+
+def _trending_ideas_impl(data: dict):
     """
     Unified endpoint:
       POST body: {
@@ -3751,12 +4269,8 @@ def trending_ideas():
       3. Run the full 8-step LangGraph research agent.
       4. Return 5 ranked ideas + trend_summary + step_counts + channel info.
     """
-    # Check required API keys
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return jsonify({"error": "GROQ_API_KEY is missing. Please configure it in your Render environment variables."}), 400
-    
-    data      = request.get_json(force=True) or {}
+    if not llm_configured():
+        return jsonify({"error": "No AI API key configured. Add GROQ_API_KEY or OPENROUTER_API_KEY."}), 400
     raw_input = (data.get("channel_url") or data.get("niche") or "").strip()
     timeframe = (data.get("timeframe") or "28d").strip()
     if timeframe not in TIMEFRAME_MAP:
@@ -3764,7 +4278,7 @@ def trending_ideas():
 
     # \u2500\u2500 Cache lookup \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
     # Same channel + timeframe within 1 hour returns instantly from cache.
-    _cache_key = "trending:" + hashlib.sha256(f"{raw_input}|{timeframe}".encode()).hexdigest()
+    _cache_key = _trending_cache_key(raw_input, timeframe)
     cached = cache.get(_cache_key)
     if cached:
         logger.info(f"[TrendingIdeas] \u2705 Cache HIT for '{raw_input[:60]}' ({timeframe})")
@@ -3837,13 +4351,39 @@ def trending_ideas():
                 titles_in_window = channel_info.get("recent_video_titles", [])[:10]
                 logger.info(f"[TrendingIdeas] No videos in window — using last {len(titles_in_window)} uploads as fallback")
 
+            # What the channel is really about: its most-watched videos plus its latest
+            # long-form uploads, not just the few titles inside the chosen window.
+            sample = fetch_channel_title_sample(channel_id)
+            popular_titles = sample["popular"]
+            recent_titles_all = _unique_titles(titles_in_window + sample["recent"])
             channel_info["recent_video_titles"] = titles_in_window
+            channel_info["recent_titles_all"] = recent_titles_all
+            channel_info["categories"] = sample.get("categories", [])
+            channel_info["channel_titles"] = _unique_titles(
+                popular_titles[:15] + recent_titles_all[:15] + popular_titles[15:] + recent_titles_all[15:])
 
             # ── Infer niche from channel ─────────────────────────────────────
-            niche_info       = infer_channel_niche(channel_info)
+            niche_info       = infer_channel_niche({**channel_info,
+                                                    "recent_video_titles": channel_info["channel_titles"]})
             channel_niche    = niche_info.get("topic", channel_info.get("channel_name", raw_input))
             channel_keywords = niche_info.get("keywords", []) + niche_info.get("search_queries", [])
+            pillars = [p for p in niche_info.get("content_pillars", []) if isinstance(p, str)]
+
+            # The channel's own titles decide what it is about. The model's summary is
+            # kept only where it agrees with them (it once called a phone-review channel
+            # "Tech Fails" from a single title, and every search followed it).
+            all_titles  = channel_info["channel_titles"]
+            title_terms = idea_diversity.channel_search_terms(all_titles)
+            if len(title_terms) >= 3:
+                model_niche = channel_niche
+                channel_niche = ", ".join(idea_diversity.restore_case(t, all_titles) for t in title_terms[:4])
+                channel_keywords = title_terms + [k for k in channel_keywords if isinstance(k, str)
+                                                  and idea_diversity.agrees_with(k, title_terms)]
+                pillars = [p for p in pillars if idea_diversity.agrees_with(p, title_terms)] or \
+                          [idea_diversity.restore_case(t, all_titles) for t in title_terms[:3]]
+                logger.info(f"[TrendingIdeas] Title terms: {title_terms} (model said: {model_niche})")
             channel_info["niche"] = channel_niche
+            channel_info["content_pillars"] = pillars[:5]
 
             logger.info(f"[TrendingIdeas] Niche: {channel_niche}")
 
@@ -3897,6 +4437,14 @@ def trending_ideas():
         channel_niche=channel_niche,
         channel_keywords=channel_keywords[:10],
         custom_system_prompt=custom_prompt,
+        channel_name=(channel_info.get("channel_name") or "").strip() if is_yt else "",
+        channel_id=(channel_info.get("channel_id") or "") if is_yt else "",
+        channel_titles=(channel_info.get("channel_titles") or recent_titles) if is_yt else [],
+        channel_recent_titles=(channel_info.get("recent_titles_all") or recent_titles) if is_yt else [],
+        channel_avg_views=int(channel_info.get("avg_views_per_video") or 0) if is_yt else 0,
+        channel_categories=list(channel_info.get("categories") or []) if is_yt else [],
+        channel_pillars=channel_info.get("content_pillars", []),
+        channel_country=channel_info.get("country", "") or "",
         step1_shortform=[],  # TikTok/Instagram FIRST
         step2_youtube=[],
         step3_trends=[],
@@ -3980,9 +4528,6 @@ def trending_ideas():
 @app.route("/api/keyword-explore", methods=["POST"])
 @limiter.limit("10 per minute")
 def explore_keyword():
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return jsonify({"error": "Groq API Key is missing. Add GROQ_API_KEY to your .env file."}), 400
 
     data = request.get_json(force=True)
     keyword = data.get("keyword", "").strip()
@@ -4003,9 +4548,8 @@ def explore_keyword():
 @app.route("/api/niche-validate", methods=["POST"])
 @limiter.limit("10 per minute")
 def validate_niche():
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return jsonify({"error": "Groq API Key is missing."}), 400
+    if not llm_configured():
+        return jsonify({"error": "No AI API key configured. Add GROQ_API_KEY or OPENROUTER_API_KEY."}), 400
 
     data = request.get_json(force=True)
     niche = data.get("niche", "").strip()
@@ -4026,9 +4570,8 @@ def validate_niche():
 @app.route("/api/script-write", methods=["POST"])
 @limiter.limit("5 per minute")
 def write_script():
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return jsonify({"error": "Groq API Key is missing."}), 400
+    if not llm_configured():
+        return jsonify({"error": "No AI API key configured. Add GROQ_API_KEY or OPENROUTER_API_KEY."}), 400
 
     data = request.get_json(force=True)
     title = data.get("title", "").strip()
@@ -4087,7 +4630,7 @@ def generate_tags():
             import re as _re
             raw_tags = _re.findall(r'"([^"]{2,60})"', content)
             if raw_tags:
-                return jsonify({"tags": raw_tags[:25]})
+                return jsonify({"tags": idea_diversity.clean_tags(raw_tags[:25])})
             return jsonify({"error": "Could not parse tags from AI response. Please try again."}), 500
         
         # If it parsed as a dict with a 'tags' key, extract it
@@ -4103,7 +4646,7 @@ def generate_tags():
         if not tags:
             return jsonify({"error": "No tags were generated. Please try a different title."}), 500
 
-        return jsonify({"tags": tags})
+        return jsonify({"tags": idea_diversity.clean_tags(tags)})
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -4120,8 +4663,8 @@ def analyze_thumbnail():
     if not title or not image_base64:
         return jsonify({"error": "Title and image are required."}), 400
 
-    openrouter_key = get_openrouter_api_key()
-    if not openrouter_key:
+    openrouter_keys = get_openrouter_api_keys()
+    if not openrouter_keys:
         return jsonify({"error": "OpenRouter API Key is missing."}), 400
 
     model = "openai/gpt-4o-mini"
@@ -4158,11 +4701,6 @@ def analyze_thumbnail():
     }}
     """
 
-    headers = {
-        "Authorization": f"Bearer {openrouter_key}",
-        "Content-Type": "application/json"
-    }
-
     payload = {
         "model": model,
         "messages": [{
@@ -4177,8 +4715,17 @@ def analyze_thumbnail():
     }
 
     try:
-        resp = _session.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=30)
-        resp_data = resp.json()
+        # Failover: a key that is out of credit, rate-limited or revoked
+        # (401/402/403/429) hands over to the next key.
+        resp_data = {}
+        for i, openrouter_key in enumerate(openrouter_keys, start=1):
+            headers = {"Authorization": f"Bearer {openrouter_key}", "Content-Type": "application/json"}
+            resp = _session.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=30)
+            resp_data = resp.json()
+            if resp.status_code in (401, 402, 403, 429) and i < len(openrouter_keys):
+                logger.warning(f"[Thumbnail] OpenRouter key {i} failed (HTTP {resp.status_code}); trying key {i + 1}")
+                continue
+            break
 
         if "error" in resp_data:
             return jsonify({"error": str(resp_data["error"])}), 500
@@ -4323,6 +4870,11 @@ def generate_community_posts():
         if not posts:
             return jsonify({"error": "No posts were generated. Please try again."}), 500
 
+        for post in posts:
+            if isinstance(post, dict) and post.get("correct_answer") and isinstance(post.get("options"), list):
+                answer = str(post["correct_answer"]).strip().lower()
+                post["correct_answer"] = next((o for o in post["options"] if str(o).strip().lower() == answer),
+                                              post["correct_answer"])
         return jsonify({"posts": posts})
     except Exception as exc:
         import traceback

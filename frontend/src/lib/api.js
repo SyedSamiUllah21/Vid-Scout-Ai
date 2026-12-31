@@ -26,7 +26,15 @@ export async function requestJson(path, options = {}, timeoutMs = 350000) {
       try {
         data = JSON.parse(rawText);
       } catch {
-        data = { error: rawText };
+        // Non-JSON body (e.g. an HTML error page): never show raw markup to the user
+        const looksHtml = /^\s*</.test(rawText);
+        data = {
+          error: response.status === 429
+            ? 'Too many requests. Please wait a minute and try again.'
+            : looksHtml
+              ? `Server error (${response.status}). Please try again.`
+              : rawText,
+        };
       }
     }
 
