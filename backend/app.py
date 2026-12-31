@@ -3723,7 +3723,6 @@ def views_trend():
     if not channel_id:
         return jsonify({"error": "channel_id is required."}), 400
 
-    last_err = None
     for key_idx, yt_key in enumerate(yt_keys, 1):
         try:
             youtube = build("youtube", "v3", developerKey=yt_key)
@@ -3745,7 +3744,7 @@ def views_trend():
                     if pub:
                         channel_published_at = datetime.strptime(pub[:10], "%Y-%m-%d").date()
             except Exception as c_err:
-                logger.error(f"[Views Trend] Failed to fetch channel stats: {c_err}")
+                logger.error(f"[Views Trend] Failed to fetch channel stats: {redact_keys(c_err)}")
 
             # Cost-efficient strategy: 
             # 2. Fetch statistics and titles for all retrieved video IDs in batches
@@ -3776,7 +3775,7 @@ def views_trend():
                             break
                     logger.info(f"[Views Trend][API] Found {len(video_ids)} recent videos via uploads playlist UU...")
                 except Exception as pl_err:
-                    logger.error(f"[Views Trend][API] Failed to fetch playlist items: {pl_err}")
+                    logger.error(f"[Views Trend][API] Failed to fetch playlist items: {redact_keys(pl_err)}")
 
             # Fallback to search if uploads playlist fails or returns empty (Cost: 100 units per page)
             if not video_ids:
@@ -3805,7 +3804,7 @@ def views_trend():
                         if not next_page_token:
                             break
                 except Exception as search_err:
-                    logger.error(f"[Views Trend][API] Failed to fetch search items: {search_err}")
+                    logger.error(f"[Views Trend][API] Failed to fetch search items: {redact_keys(search_err)}")
 
             if not video_ids:
                 return jsonify({"error": "No videos found for this channel."}), 404
@@ -3829,7 +3828,7 @@ def views_trend():
                             "title": v["snippet"]["title"]
                         })
                 except Exception as v_err:
-                    logger.error(f"[Views Trend][API] Failed to fetch video stats batch: {v_err}")
+                    logger.error(f"[Views Trend][API] Failed to fetch video stats batch: {redact_keys(v_err)}")
 
             # Sort by published date
             videos.sort(key=lambda x: x["published"])
@@ -3929,12 +3928,9 @@ def views_trend():
             err_str = str(exc).lower()
             if any(k in err_str for k in ["quota", "rate", "limit", "403", "exceeded"]) and key_idx < len(yt_keys):
                 logger.info(f"[Views Trend] Key {key_idx} quota/rate limited. Trying next...")
-                last_err = exc
                 continue
-            traceback.print_exc()
-            return jsonify({"error": str(exc)}), 500
-            
-    return jsonify({"error": str(last_err)}), 500
+            logger.error(f"[Views Trend] {redact_keys(exc)}")
+            return jsonify({"error": "YouTube did not answer for this channel. Please try again later."}), 502
 
 
 

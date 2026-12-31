@@ -146,10 +146,25 @@ def test_youtube_errors_never_show_the_api_key(monkeypatch, status):
     monkeypatch.setattr(app._session, "get", refuse)
     client = app.app.test_client()
     for path, body in (("/api/channel-insights", {"channel_id": CHANNEL}),
-                       ("/api/channel-overview", {"channel_url": "@someone"})):
+                       ("/api/channel-overview", {"channel_url": "@someone"}),
+                       ("/api/views-trend", {"channel_id": CHANNEL})):
         resp = client.post(path, json=body)
         assert resp.status_code >= 400 and "SECRETKEY" not in resp.get_data(as_text=True)
     assert "SECRETKEY" not in app.redact_keys(_youtube_error(status))
+
+
+def test_views_trend_keeps_the_api_key_out_of_the_log(monkeypatch, caplog):
+    """Its YouTube calls fail one by one and are only logged, so the log is where the key would show."""
+    from unittest.mock import MagicMock
+    youtube = MagicMock()
+    for part in ("channels", "playlistItems", "search", "videos"):
+        getattr(youtube, part).return_value.list.return_value.execute.side_effect = _youtube_error(403)
+    monkeypatch.setattr(app, "build", lambda *a, **k: youtube)
+    monkeypatch.setattr(app, "get_youtube_api_keys", lambda: ["SECRETKEY"])
+    monkeypatch.setattr(app.logger, "propagate", True)
+    resp = app.app.test_client().post("/api/views-trend", json={"channel_id": CHANNEL})
+    assert resp.status_code == 404 and "SECRETKEY" not in resp.get_data(as_text=True)
+    assert "[Views Trend]" in caplog.text and "SECRETKEY" not in caplog.text
 
 
 @pytest.mark.parametrize("url", ["http://169.254.169.254/latest", "http://localhost:6379/", "https://evil.com/youtube.com",
