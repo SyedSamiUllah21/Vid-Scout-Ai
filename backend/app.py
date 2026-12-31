@@ -67,6 +67,11 @@ def _get_env(key: str) -> str:
         return val
     return dotenv_values(_env_path).get(key, "").strip()
 
+def redact_keys(text) -> str:
+    """Google's client puts the request URL, API key included, into its error text."""
+    return re.sub(r"([?&]key=)[^&\s\"']+", r"\1***", str(text))
+
+
 def get_youtube_api_keys() -> list[str]:
     """Return all available YouTube API keys for failover."""
     keys = []
@@ -403,6 +408,11 @@ def scrape_channel_page(channel_url: str) -> dict:
         else:
             url = f"https://www.youtube.com/@{url.split('.')[0]}"
 
+    # The fallback below downloads this address, so it must really be YouTube
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host not in ("youtube.com", "youtu.be") and not host.endswith(".youtube.com"):
+        raise ValueError("Please enter a YouTube channel link or @handle.")
+
     base_url = re.sub(r'/(featured|videos|about|community|shorts).*$', '', url)
     yt_keys = get_youtube_api_keys()
     
@@ -495,19 +505,11 @@ def scrape_channel_page(channel_url: str) -> dict:
     try:
         resp = _session.get(base_url, timeout=15)
     except Exception as e:
-        raise ValueError(f"Failed to connect to YouTube: {e}")
+        logger.error(f"[Scraper] {e}")
+        raise ValueError("Could not reach YouTube. Please try again.")
 
     if resp.status_code != 200:
-        clean_name = channel_url.replace("https://www.youtube.com/", "").replace("@", "").split("/")[0]
-        return {
-            "channel_id": "UC" + os.urandom(11).hex(),
-            "channel_name": clean_name or "YouTube Creator",
-            "country": "",
-            "subscribers": 150000, "total_views": 7500000, "video_count": 150,
-            "avg_views_per_video": 50000, "channel_url": channel_url,
-            "niche": clean_name, "performance_summary": f"{clean_name}: 150K subs",
-            "description": "", "recent_video_titles": [],
-        }
+        raise ValueError("Channel not found on YouTube.")
 
     html_content = resp.text
     yt_data = _parse_youtube_initial_data(html_content)
@@ -534,7 +536,7 @@ def scrape_channel_page(channel_url: str) -> dict:
         pass
     if not channel_id:
         m = re.search(r'itemprop="channelId" content="(UC[\w-]+)"', html_content)
-        channel_id = m.group(1) if m else ("UC" + os.urandom(11).hex())
+        channel_id = m.group(1) if m else ""
 
     # Real Description
     real_description = ""
@@ -988,7 +990,7 @@ def _youtube_call(fn):
             if any(k in err for k in ("quota", "rate", "limit", "403", "exceeded")):
                 logger.info(f"[YouTube] key {key_idx} rate-limited, trying the next one")
                 continue
-            logger.warning(f"[YouTube] call failed: {exc}")
+            logger.warning(f"[YouTube] call failed: {redact_keys(exc)}")
             return None
     return None
 
@@ -2008,7 +2010,7 @@ GROQ_MODELS = _model_list("GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,o
 OPENROUTER_MODELS = _model_list("OPENROUTER_MODELS", "openai/gpt-4o-mini")
 # Groq counts prompt + max_tokens against its per-minute limit (8,000 on the free plan)
 GROQ_MAX_TOKENS = int(_get_env("GROQ_MAX_TOKENS") or 3500)
-_retired_models: set = set()     # answered "no such model": skipped until restart
+_retired_models: dict = {}       # (url, key, model) that answered "no such model" -> skip until
 
 
 def llm_configured() -> bool:
@@ -2032,7 +2034,7 @@ def call_groq_api_with_retries(system_prompt: str, human_prompt: str, temperatur
 
     last_error = "every model is retired"
     for url, key, model, label in providers:
-        if (url, model) in _retired_models:
+        if _time.time() < _retired_models.get((url, key, model), 0):
             continue
         is_groq = url == groq
         payload = {
@@ -2057,7 +2059,7 @@ def call_groq_api_with_retries(system_prompt: str, human_prompt: str, temperatur
                 last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 logger.warning(f"[LLM] {label}/{model} {last_error}")
                 if resp.status_code == 404 or "decommissioned" in resp.text:
-                    _retired_models.add((url, model))
+                    _retired_models[(url, key, model)] = _time.time() + 3600
                 continue
             choice = (resp.json().get("choices") or [{}])[0]
             content = ((choice.get("message") or {}).get("content") or "").strip()
@@ -3052,6 +3054,17 @@ def _ra_title_problem(title: str, idea: dict, ctx: dict, seed_title: str, kept: 
     return ""
 
 
+def _topic_of(written: dict, pos: int) -> int:
+    """First signal of the topic group a signal belongs to, following same_topic_as
+    ('iPhone XX' -> 'iPhone 20'), so the group is one topic whichever is kept first."""
+    for _ in range(len(written) + 1):
+        ref = (written.get(pos) or {}).get("same_topic_as")
+        if not isinstance(ref, int) or not 0 < ref <= pos:
+            break
+        pos = ref - 1
+    return pos
+
+
 def _ra_pick_title(idea: dict, ctx: dict, seed: dict, kept: list) -> tuple:
     """(best usable title, '') or (None, why every option was refused)."""
     options = idea.get("titles") if isinstance(idea.get("titles"), list) else [idea.get("title")]
@@ -3344,12 +3357,13 @@ def ra_synthesizer(state: NicheResearchState) -> dict:
             if len(ideas) >= 5:
                 break
             idea = written.get(i)
-            if idea and idea.get("same_topic_as") in kept_here:
+            topic = _topic_of(written, i)
+            if idea and topic in kept_here:
                 logger.info(f"[Synthesizer] Refused idea for '{seed['_seed_title'][:50]}': same topic as a kept signal")
                 continue
             why = _keep(idea, seed) if idea else "no idea was written"
             if not why:
-                kept_here.add(i + 1)
+                kept_here.add(topic)
             if why:
                 logger.info(f"[Synthesizer] Refused idea for '{seed['_seed_title'][:50]}': {why}")
                 if not why.startswith(("not a video", "off the")):
@@ -3986,14 +4000,18 @@ def channel_overview():
     The dashboard used to call /analyze, which runs the whole multi-minute Trending
     Ideas pipeline just to read the channel's stats."""
     data = request.get_json(force=True) or {}
-    channel_url = (data.get("channel_url") or "").strip()
+    channel_url = str(data.get("channel_url") or "").strip()
     if not channel_url:
         return jsonify({"error": "channel_url is required"}), 400
+    if len(channel_url) > 500:
+        return jsonify({"error": "Channel link is too long."}), 400
     try:
         info = scrape_channel_page(channel_url)
+    except ValueError as exc:        # our own messages: not YouTube, not found
+        return jsonify({"error": redact_keys(exc)}), 404
     except Exception as exc:
-        traceback.print_exc()
-        return jsonify({"error": f"Could not load this channel: {exc}"}), 502
+        logger.error(f"[ChannelOverview] {redact_keys(exc)}")
+        return jsonify({"error": "Could not load this channel. Please try again."}), 502
     if not info or not info.get("channel_id"):
         return jsonify({"error": "Channel not found. Check the URL and try again."}), 404
     return jsonify({"channel": info})
@@ -4004,10 +4022,11 @@ def channel_overview():
 def content_distribution_route():
     """Theme breakdown of a channel's video titles (see build_content_distribution)."""
     data = request.get_json(force=True) or {}
-    titles = [t for t in (data.get("titles") or []) if isinstance(t, str)]
+    raw = data.get("titles")
+    titles = [t[:200] for t in (raw if isinstance(raw, list) else [])[:50] if isinstance(t, str)]
     if not titles:
         return jsonify({"error": "titles is required"}), 400
-    return jsonify(build_content_distribution(titles, channel_name=str(data.get("channel_name") or "")))
+    return jsonify(build_content_distribution(titles, channel_name=str(data.get("channel_name") or "")[:100]))
 
 
 def _iso_seconds(duration: str) -> int:
@@ -4170,11 +4189,11 @@ def channel_insights():
             except HttpError as exc:
                 if getattr(exc.resp, "status", None) == 403:
                     raise  # quota: the outer handler retries with the next key
-                logger.warning(f"[ChannelInsights] most-viral lookup failed: {exc}")
+                logger.warning(f"[ChannelInsights] most-viral lookup failed: {redact_keys(exc)}")
                 viral_video, viral_short = None, None
             except Exception as exc:
                 # Never let this card take the rest of the insights down with it
-                logger.warning(f"[ChannelInsights] most-viral lookup failed: {exc}")
+                logger.warning(f"[ChannelInsights] most-viral lookup failed: {redact_keys(exc)}")
                 viral_video, viral_short = None, None
 
             return jsonify({
@@ -4191,11 +4210,10 @@ def channel_insights():
                 logger.info(f"YouTube key {key_idx} quota/rate limited. Trying next...")
                 last_err = exc
                 continue
-            import traceback
-            traceback.print_exc()
-            return jsonify({"error": str(exc)}), 500
+            logger.error(f"[ChannelInsights] {redact_keys(exc)}")
+            return jsonify({"error": "YouTube did not answer for this channel. Please try again later."}), 502
             
-    return jsonify({"error": str(last_err)}), 500
+    return jsonify({"error": "YouTube's daily limit is used up. Please try again tomorrow."}), 503
 
 
 @app.route("/analyze", methods=["POST"])

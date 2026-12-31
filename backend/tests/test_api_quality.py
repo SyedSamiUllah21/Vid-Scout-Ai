@@ -28,7 +28,7 @@ def llm(monkeypatch):
     monkeypatch.setattr(app, "OPENROUTER_MODELS", ["backup"])
     monkeypatch.setattr(app, "get_groq_api_keys", lambda: ["g1"])
     monkeypatch.setattr(app, "get_openrouter_api_keys", lambda: ["o1"])
-    monkeypatch.setattr(app, "_retired_models", set())
+    monkeypatch.setattr(app, "_retired_models", {})
 
     def post(url, headers=None, json=None, timeout=None):
         calls.append(json)
@@ -111,3 +111,59 @@ def test_best_title_first_unless_vague_or_invented():
     assert pick("Something Is Happening at Motorola", "Why Motorola Phones Got Good")[0] == "Why Motorola Phones Got Good"
     title, why = pick("Motorola Beat Apple With a $400 Phone", "Samsung Is Finally in Real Trouble")
     assert title is None and "number" in why and "drifted" in why
+
+
+def test_retired_model_is_per_key(llm, monkeypatch):
+    """One key without access to a model must not switch it off for the other key."""
+    calls, answers = llm
+    monkeypatch.setattr(app, "get_groq_api_keys", lambda: ["no-access", "ok"])
+    monkeypatch.setattr(app._session, "post", lambda url, headers=None, json=None, timeout=None: (
+        _Resp(404) if "no-access" in headers["Authorization"] else _Resp(200, json["model"])))
+    assert app.call_groq_api_with_retries("s", "h") == "big"
+    assert app.call_groq_api_with_retries("s", "h") == "big"
+
+
+def test_same_topic_works_in_both_directions():
+    written = {0: {"same_topic_as": 0}, 1: {"same_topic_as": 1}, 2: {"same_topic_as": 2}, 3: {"same_topic_as": [1]}}
+    assert [app._topic_of(written, i) for i in range(4)] == [0, 0, 0, 3]
+
+
+# ── Security ─────────────────────────────────────────────────────────────────
+CHANNEL = "UCMiJRAwDNSNzuYeN2uWa0pA"
+
+
+def _youtube_error(status):
+    import httplib2
+    return app.HttpError(httplib2.Response({"status": status}), b"{}", uri="https://youtube.googleapis.com/x?part=id&key=SECRETKEY&alt=json")
+
+
+@pytest.mark.parametrize("status", [400, 403, 500])
+def test_youtube_errors_never_show_the_api_key(monkeypatch, status):
+    def refuse(*a, **k):
+        raise _youtube_error(status)
+    monkeypatch.setattr(app, "build", refuse)
+    monkeypatch.setattr(app, "get_youtube_api_keys", lambda: ["SECRETKEY", "SECRETKEY"])
+    monkeypatch.setattr(app._session, "get", refuse)
+    client = app.app.test_client()
+    for path, body in (("/api/channel-insights", {"channel_id": CHANNEL}),
+                       ("/api/channel-overview", {"channel_url": "@someone"})):
+        resp = client.post(path, json=body)
+        assert resp.status_code >= 400 and "SECRETKEY" not in resp.get_data(as_text=True)
+    assert "SECRETKEY" not in app.redact_keys(_youtube_error(status))
+
+
+@pytest.mark.parametrize("url", ["http://169.254.169.254/latest", "http://localhost:6379/", "https://evil.com/youtube.com",
+                                 "https://youtube.com.evil.com/@a", "evil.com/youtube.com", "http://youtube.com@10.0.0.1/"])
+def test_only_youtube_addresses_are_downloaded(monkeypatch, url):
+    fetched = []
+    monkeypatch.setattr(app, "get_youtube_api_keys", lambda: [])
+    monkeypatch.setattr(app._session, "get", lambda u, **k: fetched.append(u))
+    assert app.app.test_client().post("/api/channel-overview", json={"channel_url": url}).status_code == 404
+    assert fetched == []
+
+
+def test_missing_channel_has_no_made_up_stats(monkeypatch):
+    monkeypatch.setattr(app, "get_youtube_api_keys", lambda: [])
+    monkeypatch.setattr(app._session, "get", lambda u, **k: _Resp(404))
+    resp = app.app.test_client().post("/api/channel-overview", json={"channel_url": "@nobody"})
+    assert resp.status_code == 404 and "subscribers" not in resp.get_data(as_text=True)
